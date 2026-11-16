@@ -250,7 +250,8 @@ function recsHTML() {
   const recs = curRecs()
   if (!recs.length) return '<p class="muted" style="margin:10px 0">Sin recomendaciones para este campeón por ahora. Podés reintentar o usar la pestaña Manual.</p><button class="btn" data-cmd="refreshRecs">Buscar de nuevo</button>' + (curDiag().length ? `<details style="margin-top:10px"><summary class="muted" style="font-size:12px">Ver diagnóstico</summary><pre style="white-space:pre-wrap;word-break:break-all;font-size:10px;color:var(--mut);margin:6px 0 0">${esc(curDiag().join('\n'))}</pre></details>` : '')
   const sw = S.phase === 'Lobby'
-  return recs.map((r, i) => `<div class="rec"><b class="gold">${esc(r.name)}</b>
+  const okRec = (r) => r && Array.isArray(r.perks) && r.perks.length >= 9
+  return recs.map((r, i) => !okRec(r) ? '' : `<div class="rec"><b class="gold">${esc(r.name)}</b>
     <div class="minis">${treeImg(r.primary, 'tr')}${perkImg(r.perks[0], 'k')}${r.perks.slice(1, 6).map((id) => perkImg(id)).join('')}${treeImg(r.sub, 'tr')}</div>
     <div class="row2">
       <button class="btn primary" data-cmd="${sw ? 'slotRunes' : 'applyRunes'}" ${sw ? `data-slot="${swSlot}"` : 'data-name="LoL Remote"'} data-primary="${r.primary}" data-sub="${r.sub}" data-perks="${r.perks.join(',')}">Aplicar</button>
@@ -431,7 +432,12 @@ function render() {
   } else if (!init) {
     html = '<p class="muted" style="text-align:center">Cargando recursos Data Dragon…</p>'
   } else {
-    html = (views[S.phase] || (() => `<div class="card" style="text-align:center"><h2>${PHASES[S.phase] || S.phase}</h2><p class="muted">Fase sin controles remotos necesarios.</p></div>`))()
+    try {
+      html = (views[S.phase] || (() => `<div class=\"card\" style=\"text-align:center\"><h2>${PHASES[S.phase] || S.phase}</h2><p class=\"muted\">Fase sin controles remotos necesarios.</p></div>`))()
+    } catch (err) {
+      console.error(err)
+      html = `<div class=\"card\"><h3>Error al dibujar la pantalla</h3><p class=\"muted\" style=\"margin:8px 0\">Mandame una captura de este mensaje:</p><pre style=\"white-space:pre-wrap;word-break:break-all;font-size:11px;color:#f08080\">${esc(String(err && err.stack || err)).slice(0, 700)}</pre></div>`
+    }
   }
   if (html !== lastHtml) {
     const app = $('#app')
