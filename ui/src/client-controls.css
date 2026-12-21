@@ -128,6 +128,9 @@
 .win-btn::before { content: ''; display: block; width: 16px; height: 16px; margin: auto; background: currentColor; mask: var(--icon) center / contain no-repeat; transition: filter 140ms; }
 .win-settings { --icon: url('/league/icons/control-settings.png'); }
 .win-settings::before { width: 17px; height: 17px; }
+/* LoL Remote (fork): a phone outline, drawn like the maximize glyph. */
+.win-remote { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 72 72' fill='none' stroke='%23000' stroke-width='7'%3E%3Crect x='18' y='6' width='36' height='60' rx='6'/%3E%3Cpath d='M30 54h12'/%3E%3C/svg%3E"); }
+.win-remote::before { width: 17px; height: 17px; }
 .win-hide { --icon: url('/league/icons/control-hide.png'); }
 .win-close { --icon: url('/league/icons/control-close.png'); }
 /* No client artwork exists for maximize: drawn on the same 72px grid as hide and close
