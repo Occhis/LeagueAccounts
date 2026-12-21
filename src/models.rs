@@ -50,6 +50,9 @@ pub struct Account {
     /// League suspension Riot reported at the last sign-in through the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ban: Option<Ban>,
+    /// Rank decay the League client last reported for this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<Decay>,
 }
 
 /// A League suspension read from Riot's account information.
@@ -63,6 +66,57 @@ pub struct Ban {
 impl Ban {
     pub fn active(&self, now_millis: u64) -> bool {
         self.until.is_none_or(|until| until > now_millis)
+    }
+}
+
+/// When the signed-in League client reported a queue's banked days.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecayObservation {
+    /// Unix milliseconds the countdown starts from: when the client first
+    /// reported these banked days, or reported a ranked game since.
+    pub read_at: u64,
+    /// Unix milliseconds when the client last reported these banked days.
+    /// 0 in a reading saved before this was kept.
+    #[serde(default)]
+    pub seen_at: u64,
+    /// Ranked Solo/Duo and Flex games played at the time of this reading.
+    #[serde(default)]
+    pub games: Option<u32>,
+}
+
+impl DecayObservation {
+    pub fn games_played_before(self, later: Self) -> bool {
+        matches!((self.games, later.games), (Some(before), Some(after)) if before != after)
+    }
+}
+
+/// Banked days before each ranked queue starts losing LP to inactivity.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Decay {
+    /// The observation shared by both queues, or the Solo/Duo observation
+    /// when the queues were last read separately.
+    #[serde(flatten)]
+    pub observation: DecayObservation,
+    /// Banked days last reported for Solo/Duo.
+    pub solo: Option<u32>,
+    /// Banked days last reported for Flex.
+    pub flex: Option<u32>,
+    /// How many days the Flex rank can keep losing LP once out of banked days
+    /// before it surely drops below Diamond, from the tier, division and LP the
+    /// client reported. Nothing but the client reports a Flex rank, so the
+    /// interface stops trusting the count after that. `None` in older saves.
+    #[serde(default)]
+    pub flex_decay_limit: Option<u32>,
+    /// Flex's own observation when it differs from Solo/Duo's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_observation: Option<DecayObservation>,
+}
+
+impl Decay {
+    pub fn flex_observation(self) -> DecayObservation {
+        self.flex_observation.unwrap_or(self.observation)
     }
 }
 

@@ -34,9 +34,9 @@ pub struct Settings {
     pub login_method: LoginMethod,
     /// Launch the game for the current mode after signing in.
     pub launch_game: bool,
-    /// Check for and install new releases automatically; when off, GitHub is
-    /// contacted only from Settings › Check now. Settings from before automatic
-    /// updates stored this as "check for updates".
+    /// Check for new releases at launch and every few hours, and offer them;
+    /// when off, GitHub is contacted only from Settings › Check now. Settings
+    /// from before automatic updates stored this as "check for updates".
     #[serde(alias = "checkUpdates")]
     pub auto_update: bool,
     /// Interface size in percent, from Settings › Interface size.
@@ -127,7 +127,6 @@ pub struct Shared {
     pub clipboard_generation: AtomicU64,
     pub login: Arc<LoginControl>,
     pub updater: Updater,
-    pub load_error: Option<AppError>,
 }
 
 pub fn now_ms() -> u64 {
@@ -265,6 +264,10 @@ pub fn start_refresh(app: AppHandle, shared: Arc<Shared>, accounts: Vec<Account>
         for worker in workers {
             let _ = worker.join();
         }
+        // A shutdown leaves accounts unfetched, or fetched without renewal:
+        // not a completed full refresh, so the next launch still owes one.
+        let complete = !shared.login.is_exiting()
+            && queue.lock().map(|queue| queue.is_empty()).unwrap_or(false);
 
         let mut error = match shared.manager.lock() {
             Ok(mut manager) => {
@@ -276,10 +279,10 @@ pub fn start_refresh(app: AppHandle, shared: Arc<Shared>, accounts: Vec<Account>
             }
             Err(_) => Some(fail("storage_locked")),
         };
-        if error.is_none() {
+        if error.is_none() && complete {
             logging::record(Event::RankRefreshCompleted, Reason::None);
         }
-        if exclusive {
+        if exclusive && complete {
             if let Ok(mut settings) = shared.settings.lock() {
                 let mut candidate = settings.clone();
                 candidate.last_full_refresh = now_ms();

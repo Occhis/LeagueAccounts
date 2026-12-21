@@ -5,6 +5,7 @@
 //! Passwords never cross into the web view. The UI only receives account
 //! metadata; copy/login commands read the password on the Rust side.
 
+mod decay;
 mod login_control;
 mod refresh;
 mod remote;
@@ -217,8 +218,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> CommandResult<T> + S
 async fn bootstrap(app: AppHandle, state: AppState<'_>) -> CommandResult<Bootstrap> {
     let state = Arc::clone(&state);
     blocking(move || {
+    let (accounts, load_error) = {
+        let manager = manager(&state)?;
+        let accounts = manager.accounts.iter().map(account_view).collect();
+        (accounts, manager.load_failed().then(|| fail("load_failed")))
+    };
     Ok(Bootstrap {
-        accounts: views(&state)?,
+        accounts,
         regions: REGION_MAP
             .iter()
             .map(|(label, _)| (*label).to_owned())
@@ -234,10 +240,24 @@ async fn bootstrap(app: AppHandle, state: AppState<'_>) -> CommandResult<Bootstr
             .collect(),
         version: env!("CARGO_PKG_VERSION"),
         logging_available: logging::is_available(),
-        load_error: state.load_error.clone(),
+        load_error,
         settings: settings_view(&app, &state),
         schedule: schedule(&state),
     })
+    }).await
+}
+
+/// Retry a failed startup read, never reload a healthy in-memory collection.
+/// Checking the gate and reading under one lock also serializes double clicks.
+#[tauri::command]
+async fn retry_load_accounts(state: AppState<'_>) -> CommandResult<Vec<AccountView>> {
+    let state = Arc::clone(&state);
+    blocking(move || {
+        let mut manager = manager(&state)?;
+        if manager.load_failed() {
+            manager.load_accounts().map_err(|_| fail("load_failed"))?;
+        }
+        Ok(manager.accounts.iter().map(account_view).collect())
     }).await
 }
 
@@ -837,7 +857,7 @@ fn update_status(state: AppState<'_>) -> UpdateStatus {
     state.updater.status()
 }
 
-/// Settings › Check now: installs a newer release when automatic updates are on.
+/// Settings › Check now: offers a newer release, whether or not checks are on.
 #[tauri::command]
 async fn check_update(app: AppHandle, state: AppState<'_>) -> CommandResult<UpdateStatus> {
     let shared = Arc::clone(&state);
@@ -846,12 +866,10 @@ async fn check_update(app: AppHandle, state: AppState<'_>) -> CommandResult<Upda
         .map_err(|_| fail("update_failed"))?
 }
 
+/// The user accepted the offered update: download and install it in the background.
 #[tauri::command]
-async fn update_idle(state: AppState<'_>) -> CommandResult<bool> {
-    let shared = Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || updater::idle(&shared))
-        .await
-        .map_err(|_| fail("update_failed"))
+fn install_update(app: AppHandle, state: AppState<'_>) -> CommandResult<UpdateStatus> {
+    updater::install_now(app, Arc::clone(&state))
 }
 
 #[tauri::command]
@@ -944,7 +962,7 @@ fn square_corners(window: &tauri::WebviewWindow) {
 async fn app_ready(state: AppState<'_>) -> CommandResult<bool> {
     let state = Arc::clone(&state);
     blocking(move || {
-        if state.load_error.is_some() { return Ok(false); }
+        if manager(&state)?.load_failed() { return Ok(false); }
         let Some(paths) = leagueaccounts::self_update::Paths::current() else { return Ok(false); };
         if leagueaccounts::self_update::installed_target(&paths).as_deref() != Some(env!("CARGO_PKG_VERSION")) {
             return Ok(false);
@@ -978,6 +996,7 @@ fn main() {
             bootstrap,
             app_ready,
             list_accounts,
+            retry_load_accounts,
             add_account,
             multi_add,
             update_account,
@@ -996,7 +1015,7 @@ fn main() {
             open_profile,
             update_status,
             check_update,
-            update_idle,
+            install_update,
             restart_to_update,
             open_release,
             open_logs_folder,
@@ -1012,7 +1031,8 @@ fn main() {
     // A VN login that was killed mid-way could not restore `hosts` itself.
     leagueaccounts::vn_hosts::restore_leftovers();
 
-    let provider: Arc<dyn RankProvider> = Arc::new(RankFetcher::new());
+    let login = Arc::new(LoginControl::default());
+    let provider: Arc<dyn RankProvider> = Arc::new(RankFetcher::with_shutdown(Arc::clone(&login.shutdown)));
     let mut manager = match AccountManager::new(provider) {
         Ok(manager) => manager,
         Err(_) => {
@@ -1020,10 +1040,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let load_error = manager
-        .load_accounts()
-        .err()
-        .map(|error| fail_with("load_failed", error));
+    // The manager records failed reads and blocks writes until recovery.
+    let _ = manager.load_accounts();
     let settings_path = settings_file().ok();
     let mut settings = Settings::load(settings_path.as_ref());
     // Remember a mislabeled release across launches, not just this restart.
@@ -1041,9 +1059,8 @@ fn main() {
         settings: Mutex::new(settings),
         settings_path,
         clipboard_generation: AtomicU64::new(0),
-        login: Arc::new(LoginControl::default()),
+        login,
         updater,
-        load_error,
     });
             app.manage(Arc::clone(&shared));
             app.handle().plugin(login_control::plugin(Arc::clone(&shared.login)))?;
@@ -1060,6 +1077,7 @@ fn main() {
                 }
             }
             spawn_scheduler(app.handle().clone(), Arc::clone(&shared));
+            decay::spawn_watcher(app.handle().clone(), Arc::clone(&shared));
             updater::spawn(app.handle().clone(), Arc::clone(&shared));
          let remote_state = remote::RemoteState::new(3000);
             remote::spawn_remote_server(Arc::clone(&remote_state));

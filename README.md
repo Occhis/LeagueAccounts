@@ -17,31 +17,19 @@ One-click login, live ranks and ban countdowns, with passwords kept in Windows C
 
 ## Features
 
-- **One-click login.** League Accounts opens the Riot Client, signs in and launches LoL or TFT.
-- **LoL and TFT ranks** from OP.GG, refreshed in the background (every 30 minutes by default).
-- **Duo finder.** The *Friend elo* filter shows which accounts can play ranked with a friend.
-- **Ban check.** Each login reads the account's League ban from Riot; a banned account shows the time left instead of launching a game that would disconnect you.
-- **Safe by design.** Passwords stay in Windows Credential Manager and never reach the interface.
-- **Made for daily use.** Launch with Windows, keyboard shortcuts, import/export, automatic updates, 6 languages, interface size from 80 to 200%.
+- **One-click login** to LoL or TFT through the Riot Client, with a prompt before closing an open client or match.
+- **Live ranks** for both games via OP.GG (hover a rank for its last update time).
+- **Duo finder:** filter by [visible Solo/Duo ranks](https://support.riotgames.com/en-us/league-of-legends/gameplay/ranked-tiers-divisions-and-queues) on the same server (hidden MMR still applies; KR disallows Master duos).
+- **Ban check & decay countdown:** see remaining ban time before launching, and track [Diamond+ decay](docs/rank-decay.md).
+- **Extras:** bulk add (`username--Name#TAG--password` or `username--password`), launch with Windows, keyboard shortcuts, import/export, automatic updates, 8 languages.
 
 ## Installation
 
 1. Download **`LeagueAccounts.exe`** from the [latest release](https://github.com/Tariolle/LeagueAccounts/releases/latest).
-2. Put it in a folder of your own (e.g. `Documents\LeagueAccounts`, not `Program Files`, so it can update itself) and run it.
-3. If SmartScreen says *"Windows protected your PC"* (the app is not code-signed), click **More info → Run anyway**.
+2. Place it in a user-writable folder (e.g. `Documents\LeagueAccounts`, not `Program Files`, so self-updates work) and run it.
+3. If SmartScreen warns *"Windows protected your PC"*, click **More info → Run anyway** (the binary is unsigned).
 
-Requires Windows 10 or 11 with [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on current Windows). The app updates itself from this repository's releases; turn it off in **Settings → Updates**.
-
-## Usage
-
-**Add accounts** with **Add account** (`Ctrl+N`): the Riot Client username, password, region and, optionally, the Riot ID (`Name#TAG`) used to look up ranks. To add many, paste one per line in **Bulk add**:
-
-```text
-username1--Player One#EUW--password1
-username2--password2
-```
-
-**Log in** with the card's **Log in** button. If another account is signed in, it is signed out first, and you're warned before an open League client is closed (or a match left). For 2FA or a captcha, finish in the Riot window; the game launches once the sign-in is confirmed. If Riot reports a ban, the game isn't started: the card shows the time left, and logging in again before it ends asks whether to launch the game anyway. With game launch off, a banned account still signs in to the Riot Client.
+Requires Windows 10 or 11 with [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on current Windows). Updates are offered at launch and can be toggled in **Settings → Updates**.
 
 <table>
   <tr>
@@ -60,7 +48,7 @@ username2--password2
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+V` | Log in with the selected account |
-| `Ctrl+C` | Copy the account ID (press again for the password) |
+| `Ctrl+C` / `Ctrl+Shift+C` | Copy the account ID / password |
 | `↑ ↓ ← →` | Move between accounts |
 | `Delete` | Delete the selected account (asks first) |
 | `Ctrl+F` / `Ctrl+N` / `Ctrl+,` | Search / Add account / Settings |
@@ -70,23 +58,25 @@ username2--password2
 
 </details>
 
-## Privacy and security
-
-- Passwords are stored in **Windows Credential Manager** (service `LeagueAccounts`), never in the app's files. Copied passwords are cleared from the clipboard after 30 seconds and kept out of clipboard history.
-- **Exports contain passwords in plain text.** Keep them private.
-- The app only contacts OP.GG (ranks), the Riot Client on `127.0.0.1` and GitHub (updates). No telemetry, no account server.
-- Accounts, settings and logs (fixed event codes, no account data) live in `%APPDATA%\LeagueAccounts\`.
-
-## Troubleshooting
+<details>
+<summary><b>Troubleshooting</b></summary>
 
 | Problem | What to do |
 |---|---|
 | *Riot Client was not found* | Install the Riot Client, or use **Settings → Login → Type into the previous window**. |
-| *The Riot Client login screen or sign-in status wasn't ready in time* | Open the Riot Client once manually (it may be updating), then retry. |
-| Shown online while using [Deceive](https://github.com/molenzwiebel/Deceive) | Start Deceive first, then log in with League Accounts. A Riot Client that League Accounts opens itself doesn't go through Deceive. |
-| Ranks show **Unavailable** or *Riot ID not found* | Check the Riot ID and region; OP.GG may also be rate-limiting. |
-| The client's **home page is blank or broken** while the game language is `zh_CN` | Riot never published every home-page (activity-center) asset for `zh_CN`, so pages such as `jade-home` return 404 and the home page fails to render. Switch the account's game language to `zh_MY` or `zh_TW`, or install ABC's [zh-cn-home-locale](https://github.com/pengu-lol/pengu-loader) Pengu Loader plugin, which retries a failed page with `locale=zh_TW` inside the game client. |
-| Anything else | Attach the newest file from **Log folder** (sidebar) to an [issue](https://github.com/Tariolle/LeagueAccounts/issues). |
+| The Riot Client wasn't ready in time | Open it once yourself (it may be updating), then retry. |
+| Shown online with [Deceive](https://github.com/molenzwiebel/Deceive) | Start Deceive first, then log in with League Accounts. |
+| Ranks show **Unavailable** | Check the Riot ID and region. OP.GG may also be rate-limiting. |
+| Blank client home page with game language `zh_CN` | A Riot content gap. Switch to `zh_MY` or `zh_TW`, or use the [zh-cn-home-locale](https://github.com/pengu-lol/pengu-loader) Pengu Loader plugin. |
+| Anything else | Open an [issue](https://github.com/Tariolle/LeagueAccounts/issues) with the newest file from **Settings → Log folder**. |
+
+</details>
+
+## Privacy & security
+
+- Passwords stay in **Windows Credential Manager** (never written to app files); copied passwords clear from the clipboard after 30 seconds.
+- **Exports contain plain-text passwords** — keep them private.
+- Network requests go only to OP.GG, the local Riot Client, and GitHub. No telemetry. Data and logs live in `%APPDATA%\LeagueAccounts\`.
 
 Want to build or contribute? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

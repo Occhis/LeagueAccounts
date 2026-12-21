@@ -5,7 +5,7 @@
 mod renderer;
 
 use crate::logging::{self, Event, Reason};
-use crate::models::Ban;
+use crate::models::{Ban, DecayObservation};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -996,6 +996,16 @@ impl LocalApi {
         riot_id_from_summoner(&body)
     }
 
+    /// Banked days before the signed-in player's ranks decay, read from the
+    /// game client. `None` until the client has loaded the ranked queues.
+    fn decay(&self) -> Option<DecayReading> {
+        let (status, body) = self.get("/lol-ranked/v1/current-ranked-stats")?;
+        if status != 200 {
+            return None;
+        }
+        decay_from_ranked_stats(&body, now_millis())
+    }
+
     fn sign_out(&self, cancel: &AtomicBool) -> Result<(), LoginError> {
         check_cancelled(cancel)?;
         if !self
@@ -1030,6 +1040,116 @@ fn riot_id_from_summoner(body: &serde_json::Value) -> Option<String> {
         return None;
     }
     Some(format!("{game_name}#{}", tag_line.to_uppercase()))
+}
+
+/// Tiers Riot decays for inactivity. Lower tiers have no banked days.
+const DECAY_TIERS: [&str; 4] = ["DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"];
+
+/// What a game client's ranked stats say about decay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecayReading {
+    Ranked(RankedDecayReading),
+    /// The queues are listed but none has a tier. Either the account is
+    /// unranked everywhere or the client listed its queues before their tiers,
+    /// so one such answer must not erase a reading.
+    NoTier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankedDecayReading {
+    pub observation: DecayObservation,
+    pub solo: QueueDecay,
+    pub flex: QueueDecay,
+    pub flex_decay_limit: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueDecay {
+    /// The tier can decay, but this response omitted its banked days.
+    Unavailable,
+    NoDecay,
+    Banked(u32),
+}
+
+/// Solo/Duo and Flex banked days from a `/lol-ranked/v1/current-ranked-stats`
+/// body: each queue's `warnings.daysUntilDecay`.
+///
+/// The field is only meaningful for a tier that decays, so any other tier, a
+/// missing queue or a negative value counts as "does not decay". `None` while
+/// the client is still loading: no queues yet, or a tier that decays without
+/// its count while no other queue has one either. Reading that as "nothing
+/// decays" would erase the previous reading.
+///
+/// A live client returned a count for Master Solo/Duo alongside
+/// `"warnings": null` for Diamond III Flex. Accept the available count
+/// and mark the other queue as unavailable so its last reading can age.
+fn decay_from_ranked_stats(body: &serde_json::Value, read_at: u64) -> Option<DecayReading> {
+    let queues = body["queues"].as_array().filter(|queues| !queues.is_empty())?;
+    if !queues.iter().any(|queue| queue["tier"].as_str().is_some_and(|tier| !tier.is_empty())) {
+        return Some(DecayReading::NoTier);
+    }
+    let queue = |queue_type: &str| queues.iter().find(|queue| queue["queueType"] == queue_type);
+    let decays = |queue: &serde_json::Value| {
+        let tier = queue["tier"].as_str().unwrap_or_default().to_ascii_uppercase();
+        DECAY_TIERS.contains(&tier.as_str())
+    };
+    let banked_days = |queue_type: &str| {
+        let Some(queue) = queue(queue_type).filter(|queue| decays(queue)) else { return QueueDecay::NoDecay };
+        let Some(days) = queue["warnings"]["daysUntilDecay"].as_i64() else { return QueueDecay::Unavailable };
+        u32::try_from(days).map_or(QueueDecay::NoDecay, QueueDecay::Banked)
+    };
+    let solo = banked_days("RANKED_SOLO_5x5");
+    let flex = banked_days("RANKED_FLEX_SR");
+    if matches!(
+        (solo, flex),
+        // Still loading: nothing has its count yet.
+        (QueueDecay::Unavailable, QueueDecay::Unavailable | QueueDecay::NoDecay)
+            | (QueueDecay::NoDecay, QueueDecay::Unavailable)
+    ) {
+        return None;
+    }
+    let games = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR"]
+        .into_iter()
+        .filter_map(queue)
+        .filter(|queue| queue["wins"].is_u64())
+        .map(|queue| queue["wins"].as_u64().unwrap_or(0) + queue["losses"].as_u64().unwrap_or(0))
+        .reduce(|solo, flex| solo + flex)
+        .and_then(|games| u32::try_from(games).ok());
+    let flex_decay_limit = match flex {
+        QueueDecay::Banked(_) => queue("RANKED_FLEX_SR").and_then(days_until_below_diamond),
+        _ => None,
+    };
+    Some(DecayReading::Ranked(RankedDecayReading {
+        observation: DecayObservation { read_at, seen_at: read_at, games },
+        solo,
+        flex,
+        flex_decay_limit,
+    }))
+}
+
+/// How many days a ranked queue with no banked days left can lose LP before it
+/// surely drops below Diamond: 50 LP a day through Diamond's 400 LP, and 75 a
+/// day through an apex tier's LP first. An apex rank demoted by decay is
+/// counted as landing at the top of Diamond, so the limit is never too short.
+fn days_until_below_diamond(queue: &serde_json::Value) -> Option<u32> {
+    const DIAMOND_LP: u32 = 400;
+    let lp = u32::try_from(queue["leaguePoints"].as_u64()?).ok()?;
+    let tier = queue["tier"].as_str()?.to_ascii_uppercase();
+    if tier == "DIAMOND" {
+        let divisions_above = match queue["division"].as_str()? {
+            "IV" => 0,
+            "III" => 1,
+            "II" => 2,
+            "I" => 3,
+            _ => return None,
+        };
+        // The day LP would fall below Diamond IV 0 demotes the rank.
+        Some((divisions_above * 100 + lp) / 50 + 1)
+    } else if DECAY_TIERS.contains(&tier.as_str()) {
+        Some(lp / 75 + 1 + (DIAMOND_LP - 1) / 50 + 1)
+    } else {
+        None
+    }
 }
 
 /// The Riot Client region (a `region_data` key such as `EUW`) to switch to so
@@ -1120,11 +1240,12 @@ fn check_ban(
 }
 
 /// League/TFT client processes (closing them only ends the lobby).
-const CLIENT_PROCESSES: [&str; 4] = [
+const CLIENT_PROCESSES: [&str; 5] = [
     "leagueclient.exe",
     "leagueclientux.exe",
     "leagueclientuxrender.exe",
     "tftclient.exe",
+    "tftclient-win64-shipping.exe",
 ];
 /// The in-match game process (closing it abandons the match).
 const GAME_PROCESS: &str = "league of legends.exe";
@@ -1163,19 +1284,32 @@ pub fn in_game() -> bool {
     running_processes().iter().any(|process| process.name == GAME_PROCESS)
 }
 
+/// The local API of every running League client, or `None` as soon as one
+/// of them cannot be trusted.
+///
+/// Each League client listens on its own port, described by the lockfile in its
+/// install directory; the Riot Client's API does not answer for it. Standalone
+/// TFT (`TFTClient.exe`, Unreal Engine) has no LCU lockfile.
+fn game_client_apis(processes: &[Process]) -> Option<Vec<LocalApi>> {
+    processes
+        .iter()
+        .filter(|process| process.name == "leagueclient.exe")
+        .map(|process| {
+            let executable = windows::process_path(process.pid)?;
+            let contents = std::fs::read_to_string(executable.parent()?.join("lockfile")).ok()?;
+            // Do not trust a lockfile left by a different process or installation.
+            if contents.split(':').nth(1)?.parse::<u32>().ok()? != process.pid {
+                return None;
+            }
+            LocalApi::from_lockfile(&contents)
+        })
+        .collect()
+}
+
 fn game_username(processes: &[Process]) -> Option<String> {
     let mut username: Option<String> = None;
-    for process in processes
-        .iter()
-        .filter(|process| matches!(process.name.as_str(), "leagueclient.exe" | "tftclient.exe"))
-    {
-        let executable = windows::process_path(process.pid)?;
-        let contents = std::fs::read_to_string(executable.parent()?.join("lockfile")).ok()?;
-        // Do not trust a lockfile left by a different process or installation.
-        if contents.split(':').nth(1)?.parse::<u32>().ok()? != process.pid {
-            return None;
-        }
-        let name = LocalApi::from_lockfile(&contents)?.game_username()?;
+    for api in game_client_apis(processes)? {
+        let name = api.game_username()?;
         if username
             .as_ref()
             .is_some_and(|previous| !previous.eq_ignore_ascii_case(&name))
@@ -1214,7 +1348,10 @@ impl GameStatus {
 /// Whether a game client exists; does not perform local API requests.
 pub fn game_client_running() -> bool {
     running_processes().iter().any(|process| {
-        matches!(process.name.as_str(), "leagueclient.exe" | "tftclient.exe")
+        matches!(
+            process.name.as_str(),
+            "leagueclient.exe" | "tftclient.exe" | "tftclient-win64-shipping.exe"
+        )
     })
 }
 
@@ -1226,6 +1363,34 @@ pub fn signed_in_riot_id_for(account_id: &str) -> Option<String> {
     riot_id_from_processes(&processes)
 }
 
+/// The account signed in to the running game client, with the rank decay that
+/// client reports for it.
+///
+/// Riot reports decay only to the signed-in player's own client, so this is
+/// the one way to learn it. `None` when no client is open, the clients
+/// disagree about who is signed in, the session changed while the stats were
+/// read, or the ranked queues are still loading.
+pub fn signed_in_decay() -> Option<(String, DecayReading)> {
+    let processes = running_processes();
+    let mut username: Option<String> = None;
+    let mut reading = None;
+    for api in game_client_apis(&processes)? {
+        let name = api.game_username()?;
+        if username.as_ref().is_some_and(|previous| !previous.eq_ignore_ascii_case(&name)) {
+            return None;
+        }
+        if reading.is_none() {
+            reading = api.decay();
+            // The stats belong to `name` only if it is still signed in.
+            if !api.game_username()?.eq_ignore_ascii_case(&name) {
+                return None;
+            }
+        }
+        username = Some(name);
+    }
+    Some((username?, reading?))
+}
+
 /// The signed-in player's `GameName#TagLine`, from the game client's own API.
 ///
 /// `/lol-summoner/v1/current-summoner` belongs to the League client, which
@@ -1235,17 +1400,8 @@ pub fn signed_in_riot_id_for(account_id: &str) -> Option<String> {
 /// and a lockfile whose PID matches that process.
 fn riot_id_from_processes(processes: &[Process]) -> Option<String> {
     let mut riot_id: Option<String> = None;
-    for process in processes
-        .iter()
-        .filter(|process| matches!(process.name.as_str(), "leagueclient.exe" | "tftclient.exe"))
-    {
-        let executable = windows::process_path(process.pid)?;
-        let contents = std::fs::read_to_string(executable.parent()?.join("lockfile")).ok()?;
-        // Do not trust a lockfile left by a different process or installation.
-        if contents.split(':').nth(1)?.parse::<u32>().ok()? != process.pid {
-            return None;
-        }
-        let found = LocalApi::from_lockfile(&contents)?.riot_id()?;
+    for api in game_client_apis(processes)? {
+        let found = api.riot_id()?;
         // Two clients on one machine must not disagree about who is signed in.
         if riot_id
             .as_ref()
@@ -1263,13 +1419,29 @@ pub fn status() -> GameStatus {
     let signed_in_user = LocalApi::read()
         .filter(|api| api.session() == Session::SignedIn)
         .and_then(|api| api.username());
+    let has_league = processes.iter().any(|process| process.name == "leagueclient.exe");
+    let has_tft_standalone = processes.iter().any(|process| {
+        matches!(
+            process.name.as_str(),
+            "tftclient.exe" | "tftclient-win64-shipping.exe"
+        )
+    });
+    let game_user = if has_league {
+        game_username(&processes)
+    } else if has_tft_standalone {
+        // Standalone TFT (Unreal Engine) has no LCU lockfile; its session is
+        // owned by the signed-in Riot Client that launched it.
+        signed_in_user.clone()
+    } else {
+        None
+    };
     GameStatus {
         client_open: processes
             .iter()
             .any(|process| CLIENT_PROCESSES.contains(&process.name.as_str())),
         in_game: processes.iter().any(|process| process.name == GAME_PROCESS),
         signed_in_user,
-        game_user: game_username(&processes),
+        game_user,
     }
 }
 
@@ -1697,6 +1869,161 @@ mod tests {
         ] {
             assert_eq!(riot_id_from_summoner(&body), None, "{body}");
         }
+    }
+
+    #[test]
+    fn ranked_stats_report_banked_days_only_for_tiers_that_decay() {
+        use serde_json::json;
+
+        let queue = |queue_type: &str, tier: &str, division: &str, lp: u64, days: i64| {
+            json!({
+                "queueType": queue_type, "tier": tier, "division": division, "leaguePoints": lp,
+                "wins": 30, "losses": 20, "warnings": {"daysUntilDecay": days},
+            })
+        };
+        let ranked = |body: serde_json::Value| match decay_from_ranked_stats(&body, 1_000) {
+            Some(DecayReading::Ranked(decay)) => decay,
+            other => panic!("{body}: {other:?}"),
+        };
+        let body = json!({"queues": [
+            queue("RANKED_SOLO_5x5", "DIAMOND", "II", 57, 9),
+            queue("RANKED_FLEX_SR", "MASTER", "NA", 120, 0),
+            queue("RANKED_TFT", "CHALLENGER", "NA", 900, 3),
+        ]});
+        assert_eq!(
+            ranked(body),
+            // TFT games do not bank League days.
+            RankedDecayReading {
+                observation: DecayObservation { read_at: 1_000, seen_at: 1_000, games: Some(100) },
+                solo: QueueDecay::Banked(9),
+                flex: QueueDecay::Banked(0),
+                flex_decay_limit: Some(10),
+            }
+        );
+
+        // Riot reports a number for every queue; below Diamond it means nothing.
+        let body = json!({"queues": [
+            queue("RANKED_SOLO_5x5", "EMERALD", "I", 50, 28),
+            queue("RANKED_FLEX_SR", "", "NA", 0, 0),
+        ]});
+        let decay = ranked(body);
+        assert_eq!((decay.solo, decay.flex, decay.flex_decay_limit), (QueueDecay::NoDecay, QueueDecay::NoDecay, None));
+
+        // A negative count does not decay, and tiers match in any case.
+        let body = json!({"queues": [queue("RANKED_SOLO_5x5", "grandmaster", "NA", 300, -1)]});
+        assert_eq!(ranked(body).solo, QueueDecay::NoDecay);
+        let body = json!({"queues": [queue("RANKED_SOLO_5x5", "grandmaster", "NA", 300, 14)]});
+        assert_eq!(ranked(body).solo, QueueDecay::Banked(14));
+    }
+
+    #[test]
+    fn a_flex_rank_out_of_days_is_trusted_until_it_surely_leaves_diamond() {
+        use serde_json::json;
+
+        let limit = |tier: &str, division: &str, lp: u64| {
+            days_until_below_diamond(&json!({"tier": tier, "division": division, "leaguePoints": lp}))
+        };
+        // 50 LP a day through Diamond: Diamond IV 0 LP leaves it the first day.
+        assert_eq!(limit("DIAMOND", "IV", 0), Some(1));
+        assert_eq!(limit("DIAMOND", "I", 99), Some(8));
+        // 75 a day through apex LP first, then all of Diamond.
+        assert_eq!(limit("MASTER", "NA", 0), Some(9));
+        assert_eq!(limit("GRANDMASTER", "NA", 600), Some(17));
+        assert_eq!(limit("EMERALD", "I", 50), None);
+    }
+
+    #[test]
+    fn ranked_stats_from_a_live_client_count_the_one_ranked_queue() {
+        use serde_json::json;
+
+        // Shape a live League client returned (November 2026) for an account
+        // ranked only in Solo/Duo. `displayDecayWarning` stays false with 3 days
+        // left, so it cannot decide whether to show decay; unranked queues have
+        // an empty tier and no warnings at all.
+        let unranked = |queue_type: &str| json!({"queueType": queue_type, "tier": "", "division": "NA", "warnings": null});
+        let body = json!({"queues": [
+            {"queueType": "RANKED_SOLO_5x5", "tier": "MASTER", "division": "NA", "leaguePoints": 64,
+             "wins": 112, "losses": 98, "warnings": {
+                "daysUntilDecay": 3, "demotionWarning": 0, "displayDecayWarning": false,
+                "timeUntilInactivityStatusChanges": -1,
+            }},
+            unranked("JADE_RANKED_SOLO_5x5"),
+            unranked("RANKED_FLEX_SR"),
+            unranked("RANKED_TFT"),
+            unranked("RANKED_TFT_DOUBLE_UP"),
+            unranked("RANKED_PREMADE_5x5"),
+        ]});
+        assert_eq!(
+            decay_from_ranked_stats(&body, 7),
+            Some(DecayReading::Ranked(RankedDecayReading {
+                // An unranked Flex queue without a record does not hide the games played.
+                observation: DecayObservation { read_at: 7, seen_at: 7, games: Some(210) },
+                solo: QueueDecay::Banked(3),
+                flex: QueueDecay::NoDecay,
+                flex_decay_limit: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_diamond_flex_rank_without_a_count_does_not_hold_back_solo_duo() {
+        use serde_json::json;
+
+        // Shape a live League client returned (December 2026) for an account
+        // that is Master in Solo/Duo and Diamond III in Flex: Riot sends no
+        // warnings at all for the Flex rank. Treating that as "still loading"
+        // discarded every reading, so the card kept counting down from an old
+        // one while the client said 14 days.
+        let body = json!({"queues": [
+            {"queueType": "RANKED_SOLO_5x5", "tier": "MASTER", "division": "NA", "leaguePoints": 1121,
+             "wins": 526, "losses": 477, "warnings": {
+                "daysUntilDecay": 14, "demotionWarning": 0, "displayDecayWarning": false,
+                "timeUntilInactivityStatusChanges": -1,
+            }},
+            {"queueType": "RANKED_FLEX_SR", "tier": "DIAMOND", "division": "III", "leaguePoints": 83,
+             "wins": 101, "losses": 83, "warnings": null},
+            {"queueType": "RANKED_PREMADE_5x5", "tier": "EMERALD", "division": "I", "leaguePoints": 0,
+             "wins": 0, "losses": 1, "warnings": null},
+        ]});
+        assert_eq!(
+            decay_from_ranked_stats(&body, 7),
+            Some(DecayReading::Ranked(RankedDecayReading {
+                observation: DecayObservation { read_at: 7, seen_at: 7, games: Some(1187) },
+                solo: QueueDecay::Banked(14),
+                flex: QueueDecay::Unavailable,
+                flex_decay_limit: None,
+            }))
+        );
+        // The same holds the other way round.
+        let body = json!({"queues": [
+            {"queueType": "RANKED_SOLO_5x5", "tier": "DIAMOND", "division": "I", "warnings": null},
+            {"queueType": "RANKED_FLEX_SR", "tier": "DIAMOND", "division": "II", "leaguePoints": 40,
+             "warnings": {"daysUntilDecay": 21}},
+        ]});
+        let Some(DecayReading::Ranked(decay)) = decay_from_ranked_stats(&body, 7) else { panic!("{body}") };
+        assert_eq!((decay.solo, decay.flex), (QueueDecay::Unavailable, QueueDecay::Banked(21)));
+    }
+
+    #[test]
+    fn ranked_stats_still_loading_are_not_read_as_no_decay() {
+        use serde_json::json;
+
+        for body in [json!({}), json!({"queues": []}), json!({"queues": null}), json!(null)] {
+            assert_eq!(decay_from_ranked_stats(&body, 1_000), None, "{body}");
+        }
+        // A tier that decays without its count yet.
+        let body = json!({"queues": [
+            {"queueType": "RANKED_SOLO_5x5", "tier": "DIAMOND", "warnings": null},
+            {"queueType": "RANKED_FLEX_SR", "tier": "DIAMOND"},
+        ]});
+        assert_eq!(decay_from_ranked_stats(&body, 1_000), None);
+        // Queues listed before their tiers look like an unranked account, which
+        // the watcher only believes once it lasts.
+        let body = json!({"queues": [
+            {"queueType": "RANKED_SOLO_5x5", "tier": "", "warnings": null},
+            {"queueType": "RANKED_FLEX_SR", "tier": null},
+        ]});
+        assert_eq!(decay_from_ranked_stats(&body, 1_000), Some(DecayReading::NoTier));
     }
 
     #[test]

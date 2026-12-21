@@ -138,6 +138,7 @@ function enhance(select: HTMLSelectElement): void {
     const usable = 6 * 31;
     const downwards = below >= Math.min(natural, usable) || above < usable;
     const room = Math.max(120, Math.min(downwards ? below : above, natural));
+    scroller.style.maxHeight = `${room}px`;
     list.style.maxHeight = `${room}px`;
     list.style.top = downwards ? `${box.bottom}px` : "auto";
     list.style.bottom = downwards ? "auto" : `${window.innerHeight - box.top}px`;
@@ -163,6 +164,7 @@ function enhance(select: HTMLSelectElement): void {
     if (!isOpen()) return;
     list.hidePopover();
     // Placement was measured for this frame; the next open measures again.
+    scroller.style.removeProperty("max-height");
     list.style.removeProperty("max-height");
     list.style.removeProperty("top");
     list.style.removeProperty("bottom");
@@ -271,7 +273,7 @@ function enhance(select: HTMLSelectElement): void {
   if (frame && !frame.dataset.framedClick) {
     frame.dataset.framedClick = "1";
     frame.addEventListener("click", (event) => {
-      if ((event.target as Element).closest(".framed-dropdown")) return;
+      if ((event.target as Element).closest(".framed-dropdown, input")) return;
       const first = frame.querySelector<HTMLElement>(".framed-dropdown:not(.is-disabled) .framed-dropdown-current");
       // Focus first, as a <label> does for its select, so the keyboard follows the click.
       first?.focus();

@@ -35,8 +35,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       for (const mode of ["lol", "tft"]) {
         await page.click(`.mode-btn[data-mode="${mode}"]`);
         assert.equal(await count(), 11);
-        const distribution = await page.$$eval(".dist-row", rows => rows.map(row => [row.dataset.tier, row.querySelector(".dist-count").textContent]));
-        assert.deepEqual(distribution, expected.map(tier => [tier, "1"]));
+        assert.deepEqual(await page.$$eval(".dist-row", rows => rows.map(row => row.dataset.tier)), expected);
       }
       await page.click('#accounts > .card:first-child [data-act="menu"]');
       await menuAction("Edit");
@@ -74,7 +73,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       }
       await page.click('.modal [data-value="save"]');
       await page.waitForSelector(".modal", { hidden: true });
-      assert.match(await text("#accounts > .card:first-child"), /unsaved description/);
+      assert.equal(await page.$eval("#accounts > .card:first-child .chip-note", el => el.dataset.tooltip), "unsaved description");
     });
     await t.test("rank, region and search filters keep counts and reset in sync", async () => {
       await open();
@@ -85,13 +84,12 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       await page.type("#search", "Hextech");
       assert.equal(await count(), 1);
       assert.equal(await text("#account-count"), "1 of 11 accounts");
-      await page.click("#clear-filters");
+      await page.select("#region-filter", "all");
+      await page.$eval("#search", el => { el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); });
       assert.equal(await count(), 11);
       await page.click('.dist-row[data-tier="Diamond"]');
       assert.equal(await count(), 1);
-      await page.click("#clear-filters");
-      // Pin a lost click here rather than at the sort below (seen once in CI).
-      await page.waitForSelector("#clear-filters", { hidden: true, timeout: 2000 });
+      await page.click('.dist-row[data-tier="Diamond"]');
       assert.equal(await count(), 11);
       await page.select("#sort", "level");
       assert.match(await text("#accounts > .card:first-child"), /Lux Main/);
@@ -99,12 +97,121 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       await page.keyboard.press("ArrowRight");
       assert.match(await text("#accounts > .selected"), /Hextech Fox/);
     });
+    await t.test("Duo Finder includes Iron and Silver in either direction and keeps unranked", async () => {
+      await open();
+      const ranks = () => page.$$eval("#accounts > .card .rank-name", els => els.map(el => el.textContent));
+      await page.select("#friend-tier", "Silver");
+      assert.deepEqual(await ranks(), ["Gold III", "Silver I", "Bronze I", "Iron IV", "Unranked"]);
+      await page.select("#friend-tier", "Iron");
+      assert.deepEqual(await ranks(), ["Silver I", "Bronze I", "Iron IV", "Unranked"]);
+      assert.equal(await page.$(".duo-check"), null);
+      await page.select("#friend-tier", "all");
+      assert.equal(await count(), 11);
+    });
+    await t.test("Duo Finder filters on the shown rank even when it is stale", async () => {
+      await open();
+      await page.evaluate(async () => {
+        const { api } = await import("/src/api.ts");
+        for (const account of await api.listAccounts()) if (account.rankProvenance) account.rankProvenance.freshness = "stale";
+      });
+      await page.select("#friend-tier", "Diamond");
+      const ranks = await page.$$eval("#accounts > .card .rank-name", els => els.map(el => el.textContent));
+      assert.equal(ranks.some(rank => /Platinum|Gold|Silver|Bronze|Iron/.test(rank)), false, ranks.join());
+    });
+    await t.test("Solo/Duo boundaries give the same estimate in both orders", async () => {
+      await open();
+      const rank = (tier, division = "I", lp = "") => ({ tier, division, lp });
+      const master = lp => rank("Master", "", lp);
+      const diamond = div => rank("Diamond", div);
+      const emerald = div => rank("Emerald", div);
+      const cases = [
+        [rank("Iron"), rank("Silver"), "candidate"],
+        [rank("Bronze"), rank("Gold"), "outside"],
+        [rank("Gold"), rank("Platinum"), "candidate"],
+        [rank("Platinum"), emerald("IV"), "check"],
+        [emerald("II"), diamond("IV"), "check"],
+        [emerald("III"), diamond("IV"), "outside"],
+        [emerald("I"), diamond("3"), "check"],
+        [emerald("II"), diamond("III"), "outside"],
+        [diamond("I"), diamond("III"), "check"],
+        [diamond("I"), diamond("IV"), "outside"],
+        [diamond("?"), diamond("IV"), "check"],
+        [diamond("I"), master("199"), "check"],
+        [diamond("I"), master("200"), "outside"],
+        [diamond("I"), master("201"), "outside"],
+        [diamond("II"), master("0"), "outside"],
+        [diamond("I"), master(""), "check"],
+        [diamond("I"), master("201 LP"), "check"],
+        [master("100"), master("500"), "check"],
+        [master("100"), master("501"), "outside"],
+        [master(""), master("501"), "check"],
+        [master("0"), master("1"), "outside", "KR"],
+        [master("1"), diamond("I"), "outside", "kr"],
+        [master("100"), master("501"), "check", null],
+        [rank("Grandmaster"), master("400"), "outside"],
+        [rank("Challenger"), rank("Challenger"), "outside"],
+        [rank("Unranked"), rank("Iron"), "check"],
+        [rank("Error"), rank("Gold"), "check"],
+        [rank("Unknown"), rank("Gold"), "check"],
+      ];
+      const results = await page.evaluate(async rows => {
+        const { duoEligibility } = await import("/src/ranks.ts");
+        return rows.map(([a, b, , region = "EUW"]) => [duoEligibility(a, b, region), duoEligibility(b, a, region)]);
+      }, cases);
+      cases.forEach((row, i) => assert.deepEqual(results[i], [row[2], row[2]], JSON.stringify(row)));
+    });
+    await t.test("a Master friend keeps Masters without asking for LP; Diamond I applies the 200 LP cap", async () => {
+      await open("main", { width: 980, height: 640 });
+      assert.equal(await page.$("#friend-lp"), null);
+      await page.select("#friend-tier", "Master");
+      assert.match(await text("#accounts"), /Arcane Scholar/);
+      await noHorizontalOverflow(".main");
+      await page.select("#friend-tier", "Diamond");
+      await page.select("#friend-division", "I");
+      assert.doesNotMatch(await text("#accounts"), /Arcane Scholar/); // 210 LP in the demo
+    });
+    await t.test("cards retain last observations and age LoL and TFT independently", async () => {
+      await open();
+      const results = await page.evaluate(async () => {
+        const { api } = await import("/src/api.ts");
+        const { rankObservation } = await import("/src/ranks.ts");
+        const [fox, kebab, queen, snow] = await api.listAccounts();
+        const cutoff = fox.rankProvenance.freshUntil;
+        const at = now => rankObservation(fox, "lol", now).status;
+        const statuses = [at(cutoff), at(cutoff + 1)];
+        fox.rankProvenance.freshUntil = Date.now() - 1;
+        kebab.rankProvenance.error = "rate_limited";
+        queen.rankProvenance.error = "provider_unavailable";
+        snow.rankProvenance = null;
+        fox.tftProvenance.error = "rate_limited";
+        return statuses;
+      });
+      assert.deepEqual(results, ["fresh", "stale"]);
+      await page.select("#sort", "level"); // re-render with the edited observations
+      // Freshness lives in the rank tooltip, not as extra lines on the card.
+      assert.doesNotMatch(await text("#accounts"), /Check in client|As of|Checked|Stale|Rate limited/);
+      const tips = () => page.$$eval(".rank-name", els => els.map(el => el.dataset.tooltip.split("\n")[0]));
+      const statuses = async () => (await tips()).filter(tip => ["Rate limited", "Stale", "Unavailable"].includes(tip)).sort();
+      assert.deepEqual(await statuses(), ["Rate limited", "Stale", "Unavailable"]);
+      assert.equal((await page.$$eval(".rank-name", els => els.map(el => el.dataset.tooltip))).some(tip => /As of/.test(tip)), true);
+      await page.click('.mode-btn[data-mode="tft"]');
+      assert.deepEqual(await statuses(), ["Rate limited"]);
+    });
+    await t.test("the empty collection reports startup client detection, not a running client", async () => {
+      await open();
+      for (const [scene, status] of [["empty", /Riot Client detected/], ["client-missing", /not found.*Install it/]]) {
+        await page.goto(`${demo.base}?scene=${scene}`, { waitUntil: "networkidle0" });
+        await page.waitForSelector("#empty .client-detection", { visible: true });
+        assert.match(await text("#empty .client-detection"), status);
+        assert.equal(await count(), 0);
+      }
+    });
     await t.test("game modes use their respective client crests; compact view fits minimum size", async () => {
       await open();
       await page.click('.mode-btn[data-mode="tft"]');
       assert.match(await text("#queue-label"), /Teamfight Tactics/i);
       await page.waitForFunction(() => [...document.querySelectorAll("#accounts .emblem img")].every(img => img.complete && img.naturalWidth > 0));
-      // The client renders RANKED_TFT with the same full emblems; mini crests stay in the sidebar.
+      // The client renders RANKED_TFT with the same full emblems; mini crests stay in the tier filter.
       assert.equal(await page.$$eval("#accounts .emblem img", imgs => imgs.every(img => /\/ranks\/\w+\.png$/.test(img.src) && img.naturalWidth > 0)), true);
       assert.equal(await page.$$eval(".dist-emblem img", imgs => imgs.length > 0 && imgs.every(img => img.src.endsWith("-tft.svg") || img.src.endsWith("unranked-tft.svg") || img.src.endsWith("/crests/unranked.svg"))), true);
       await page.click('[data-view="list"]');
@@ -202,6 +309,33 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(bounds, true);
       await page.select("#region-filter", "EUW");
       await page.waitForSelector('[role="tooltip"]', { hidden: true });
+    });
+    await t.test("Diamond and above count rank decay down and explain it; other ranks and TFT show none", async () => {
+      await open();
+      const chips = () => page.$$eval("#accounts > .card", cards => Object.fromEntries(cards
+        .map(card => [card.querySelector(".game-name").textContent, card.querySelector(".chip-decay")])
+        .filter(([, chip]) => chip)
+        .map(([name, chip]) => [name, {
+          label: chip.textContent.trim(),
+          urgency: chip.className.replace("chip chip-decay", "").trim(),
+          tooltip: chip.dataset.tooltip,
+        }])));
+      // The demo readings are two days old, so each card has subtracted two days.
+      const decay = await chips();
+      assert.deepEqual(Object.keys(decay).sort(), ["Arcane Scholar", "Hextech Fox", "Lux Main"]);
+      assert.deepEqual([decay["Hextech Fox"].label, decay["Hextech Fox"].urgency], ["Decay in 9d", ""]);
+      assert.deepEqual([decay["Lux Main"].label, decay["Lux Main"].urgency], ["Decay in 2d", "is-soon"]);
+      assert.deepEqual([decay["Arcane Scholar"].label, decay["Arcane Scholar"].urgency], ["Decaying", "is-decaying"]);
+      const [queues, rules, read] = decay["Lux Main"].tooltip.split("\n");
+      assert.equal(queues, "Banked days before decay: Solo/Duo 2 · Flex 11");
+      assert.match(rules, /7 days in Diamond \(up to 28\) or 1 day in Master and above \(up to 14\)/);
+      assert.match(read, /^Read from the League client on .+\. Games played while League Accounts was closed/);
+      await page.hover("#accounts .chip-decay.is-soon");
+      await page.waitForSelector('[role="tooltip"]');
+      // The explanation keeps its lines instead of running them together.
+      assert.equal(await page.$eval('[role="tooltip"]', el => getComputedStyle(el).whiteSpace), "pre-line");
+      await page.click('.mode-btn[data-mode="tft"]');
+      assert.equal(await page.$$eval("#accounts .chip-decay", elements => elements.length), 0);
     });
     await t.test("adding an account without a Riot ID retains one-click login and the edit action", async () => {
       await open("add");
@@ -363,7 +497,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       await page.keyboard.press("Enter");
       assert.equal((await flyout("#sort")).open, false);
       assert.equal(await page.$eval("#sort", el => el.value), "name");
-      assert.equal(await text("#sort + .framed-dropdown .framed-dropdown-current"), "Name");
+      assert.equal(await text("#sort + .framed-dropdown .framed-dropdown-current"), "Name ▲");
       // The frame's own label opens its first dropdown; the division appears with a tier that has one.
       assert.equal(await page.$eval("#friend-division + .framed-dropdown", el => getComputedStyle(el).display), "none");
       await page.click("#friend-wrap .select-label");
@@ -375,7 +509,14 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       // A clicked option closes the flyout; the frame's label handler must not reopen it.
       await page.click("#friend-tier + .framed-dropdown .framed-dropdown-current");
       const gold = await page.$$eval("#friend-tier option", options => options.findIndex(option => option.value === "Gold"));
-      await page.click(`#friend-tier + .framed-dropdown .framed-dropdown-option[data-index="${gold}"]`);
+      // Wait until the animated flyout actually exposes the option to pointer events.
+      const option = `#friend-tier + .framed-dropdown .framed-dropdown-option[data-index="${gold}"]`;
+      await page.waitForFunction(selector => {
+        const item = document.querySelector(selector);
+        const box = item.getBoundingClientRect();
+        return item.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      }, {}, option);
+      await page.click(option);
       assert.equal(await page.$eval("#friend-tier", el => el.value), "Gold");
       assert.equal((await flyout("#friend-tier")).open, false);
       await page.click('[data-action="settings"]');
@@ -411,7 +552,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       await open();
       const layout = () => page.evaluate(() => {
         const box = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round); };
-        return { header: box(".collection-header"), toolbar: box(".toolbar"), card: box("#accounts > .card"), gridWidth: box("#accounts")[2], countRight: Math.round(document.querySelector("#account-count").getBoundingClientRect().right) };
+        return { toolbar: box(".toolbar"), card: box("#accounts > .card"), gridWidth: box("#accounts")[2] };
       });
       const before = await layout();
       assert.equal(await page.$eval(".main", el => el.scrollHeight > el.clientHeight), true);
@@ -419,7 +560,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(await count(), 1);
       assert.equal(await page.$eval(".main", el => el.scrollHeight > el.clientHeight), false);
       assert.deepEqual(await layout(), before);
-      await page.click("#clear-filters");
+      await page.$eval("#search", el => { el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); });
       assert.deepEqual(await layout(), before);
       assert.match(await text("#schedule"), /Next rank update:\s*\d+:\d{2}/i);
       await page.click("#schedule");
@@ -482,11 +623,19 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(await page.evaluate(() => window.__saveCalls), 1);
       await page.evaluate(() => window.__finishSave());
       await page.waitForFunction(() => !document.querySelector('.modal [data-value="save"]').disabled);
-      assert.doesNotMatch(await text('#accounts'), /Committed only once/);
+      assert.notEqual(
+        await page.$eval('#accounts > .card:first-child', card => card.querySelector('.chip-note')?.dataset.tooltip ?? ""),
+        "Committed only once",
+      );
+      assert.match(await text('.modal .form-error[role="alert"]'), /Couldn.t save/);
+      assert.equal(await page.$('.toast-error'), null);
       await page.click('.modal [data-value="save"]');
       await page.waitForSelector('.modal', { hidden: true });
       assert.equal(await page.evaluate(() => window.__saveCalls), 2);
-      assert.match(await text('#accounts'), /Committed only once/);
+      assert.equal(
+        await page.$eval('#accounts > .card:first-child .chip-note', el => el.dataset.tooltip),
+        "Committed only once",
+      );
     });
     assert.deepEqual(errors, []);
   } finally {

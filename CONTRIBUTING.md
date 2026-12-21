@@ -2,7 +2,11 @@
 
 ## Building from source
 
-Requirements: [Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) 20+, and the Visual Studio C++ Build Tools.
+Requirements: [Rust](https://rustup.rs) (MSVC toolchain), [Node.js](https://nodejs.org) 22+, and the Visual Studio C++ Build Tools.
+
+With [mise](https://mise.jdx.dev), `mise install` sets up Node and Rust at the
+versions CI uses, and `mise tasks` lists shortcuts for the commands below
+(`mise run dev`, `mise run test`, `mise run lint`, ...).
 
 `rust-toolchain.toml` pins the MSVC toolchain. A GNU toolchain also compiles,
 but it links `WebView2Loader.dll` dynamically: that exe only starts next to the
@@ -29,7 +33,7 @@ Account data lives in `%APPDATA%\LeagueAccounts` and is untouched.
 
 `npm run dev` serves the interface at **http://localhost:1420** with 11 synthetic accounts (one per rank from Iron to Challenger, plus Unranked, in LoL and TFT). A **DEV DATA** badge marks the preview. Login, refresh, edits and settings are simulated in memory: no real accounts, credentials, files or Riot Client connections are used. **Reset demo** restores the sample data.
 
-`?scene=` opens a specific screen: `tft`, `list`, `settings`, `add`, `menu`, `login`, `update`, `updating` (update found at launch), `restart` (update installed in the background) and `loading` (holds the startup screen).
+`?scene=` opens a specific screen: `tft`, `list`, `settings`, `add`, `menu`, `login`, `update` (update offered at launch), `update-manual` (one the app can't install), `restart` (update installed, ready to restart) and `loading` (holds the startup screen).
 
 ## Translations
 

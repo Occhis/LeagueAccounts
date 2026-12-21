@@ -12,6 +12,19 @@ const lol = (tier: string, division: string, lp: string, finished = "Gold II", r
 });
 const tft = (tier: string, division: string, lp: string, lastSet = "Unranked") => ({ tier, division, lp, lastSet });
 
+// Demo data: Diamond and above decay. One reading per urgency, read two days
+// ago so the cards show the countdown rather than the raw reading.
+const twoDaysAgo = Date.now() - 2 * 86_400_000;
+const demoDecay: Record<string, AccountView["decay"]> = {
+  mainacc01: { readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 11, flex: null },
+  gm_lux: {
+    readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 4, flex: 14,
+    flexObservation: { readAt: twoDaysAgo - 86_400_000, seenAt: twoDaysAgo - 86_400_000 },
+  },
+  scholarly: { readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 1, flex: null },
+};
+
+const now = Date.now();
 const sample: AccountView[] = [
   ["mainacc01", "Hextech Fox#EUW", "EUW", "412", "main", lol("Diamond", "II", "57", "Emerald I", "Diamond IV 12LP"), tft("Master", "", "142", "Diamond I")],
   ["smurfy_tr", "Kebab Enjoyer#TR1", "TR", "187", "smurf", lol("Emerald", "IV", "23", "Platinum I"), tft("Gold", "III", "64", "Gold IV")],
@@ -39,7 +52,18 @@ const sample: AccountView[] = [
   skipProfileUpdate: (regionDisplay as string) === "VN2",
   lol: lolRank as AccountView["lol"],
   tft: tftRank as AccountView["tft"],
+  rankProvenance: {
+    source: "OP.GG", fetchedAt: now - 60_000, sourceUpdatedAt: now - 300_000,
+    freshness: "fresh" as const, freshUntil: now + 600_000,
+    renewalAttempted: false, renewalSucceeded: false, error: null,
+  },
+  tftProvenance: {
+    source: "OP.GG", fetchedAt: now - 120_000, sourceUpdatedAt: null,
+    freshness: "unknown" as const, freshUntil: null,
+    renewalAttempted: false, renewalSucceeded: false, error: null,
+  },
   ban: accountId === "smurfy_tr" ? { until: Date.now() + (6 * 24 + 13) * 3_600_000 } : null,
+  decay: demoDecay[accountId as string] ?? null,
 }));
 
 type Handler<T> = (payload: T) => void;
@@ -68,24 +92,19 @@ const settings: Settings = {
   tftInstalled: true,
 };
 
-// Updates: `?scene=updating` finds one at launch (the update screen),
-// `?scene=restart` installs one in the background (the restart notice).
+// Updates: `?scene=update` offers one at launch, `?scene=update-manual` one
+// that can't be installed here, `?scene=restart` one already installed.
 const release = { version: "3.1.0", name: "v3.1.0", url: "https://github.com/", notes: "", publishedAt: "" };
-let update: UpdateStatus = { phase: "checking", current: "3.0.3-dev", release: null, received: 0, total: 0, launch: true, seq: 1 };
+let update: UpdateStatus = { phase: "checking", current: "3.0.3-dev", release: null, received: 0, total: 0, installable: false, seq: 1 };
 const setUpdate = (change: Partial<UpdateStatus>) => {
   update = { ...update, ...change, seq: update.seq + 1 };
   listeners.status.forEach((handler) => handler(update));
 };
 /** About six seconds of simulated download, then installed. */
-function simulateInstall(launch: boolean): void {
+function simulateInstall(): void {
   const total = 14_680_064;
-  setUpdate({ phase: "downloading", release, received: 0, total, launch });
-  // At launch, start progressing once the update screen or the app is showing: a slow cold
-  // start must not reach the launch check after the install already finished (and restarted).
-  let shown = !launch;
+  setUpdate({ phase: "downloading", received: 0, total });
   const timer = setInterval(() => {
-    shown ||= document.querySelector("#startup-loader .update-screen") !== null || document.body.classList.contains("ready");
-    if (!shown) return;
     const received = Math.min(total, update.received + total / 30);
     setUpdate({ received });
     if (received < total) return;
@@ -96,14 +115,19 @@ function simulateInstall(launch: boolean): void {
 
 export function installMock(): void {
   const scene = new URLSearchParams(location.search).get("scene");
-  const slowStart = scene === "slow-update" || scene === "late-update";
-  const checkDelay = scene === "late-update" ? 7000 : scene === "slow-update" ? 3800 : scene === "restart" ? 1500 : 300;
   setTimeout(() => {
-    if (scene === "updating" || slowStart) simulateInstall(true);
-    else if (scene === "restart") setUpdate({ phase: "ready", release, launch: false });
+    if (scene === "update") setUpdate({ phase: "available", release, installable: true });
+    else if (scene === "update-manual") setUpdate({ phase: "available", release, installable: false });
+    else if (scene === "restart") setUpdate({ phase: "ready", release, installable: true });
     else setUpdate({ phase: "upToDate", release: { ...release, version: "3.0.3" } });
-  }, checkDelay);
-  let accounts = structuredClone(sample);
+  }, 300);
+  let loadFailed = scene === "load-failed";
+  let rankSaveFailed = scene === "rank-save-failed";
+  let accounts = loadFailed ? [] : structuredClone(sample);
+  if (scene === "empty" || scene === "client-missing") {
+    accounts = [];
+    settings.riotClientFound = scene === "empty";
+  }
   const find = (key: Key) => accounts.find((account) => keyId(account) === keyId(key));
   const fakeFetch = (targets: AccountView[], exclusive = false) => {
     listeners.pending.forEach((handler) => handler(targets.map((account) => ({ accountId: account.accountId, region: account.region }))));
@@ -121,7 +145,6 @@ export function installMock(): void {
 
   Object.assign(api, {
     bootstrap: async () => {
-      if (slowStart) await wait(3200);
       return {
       accounts,
       regions: ["EUW", "EUNE", "NA", "KR", "TR", "BR", "JP", "OCE", "RU", "LAN", "LAS", "ME", "SEA", "TW", "VN"],
@@ -135,7 +158,7 @@ export function installMock(): void {
       ],
       version: "3.0.3-dev",
       loggingAvailable: true,
-      loadError: null,
+      loadError: loadFailed ? { code: "load_failed", detail: null } : null,
       settings,
       schedule: { enabled: true, intervalMinutes: 30, nextAt: Date.now() + 23 * 60_000, lastAt: Date.now() - 7 * 60_000, running: false },
       };
@@ -165,11 +188,14 @@ export function installMock(): void {
     checkUpdate: async () => {
       await wait(400);
       if (update.phase === "ready" || update.phase === "downloading") return update;
-      if (settings.autoUpdate) simulateInstall(false);
-      else setUpdate({ phase: "available", release, launch: false });
+      setUpdate({ phase: "available", release, installable: true });
       return update;
     },
-    updateIdle: async () => true,
+    installUpdate: async () => {
+      if (update.phase !== "available" || !update.installable) throw new ApiError("update_not_ready");
+      simulateInstall();
+      return update;
+    },
     restartToUpdate: async () => {
       if (update.phase !== "ready") throw new ApiError("update_not_ready");
       setUpdate({ phase: "restarting" });
@@ -178,6 +204,11 @@ export function installMock(): void {
     },
     openRelease: async () => {},
     listAccounts: async () => accounts,
+    retryLoadAccounts: async () => {
+      if (loadFailed) accounts = structuredClone(sample);
+      loadFailed = false;
+      return accounts;
+    },
     addAccount: async (input: NewAccount) => {
       const account: AccountView = {
         accountId: input.accountId,
@@ -233,6 +264,12 @@ export function installMock(): void {
       accounts = accounts.filter((account) => keyId(account) !== keyId(key));
     },
     refreshRanks: async () => {
+      if (rankSaveFailed) {
+        rankSaveFailed = false;
+        const error = { code: "save_failed", detail: null };
+        listeners.done.forEach(handler => handler({ error, exclusive: true, auto: false }));
+        return 0;
+      }
       setTimeout(() => fakeFetch(accounts, true), 50);
       return accounts.length;
     },

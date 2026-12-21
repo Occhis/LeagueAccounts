@@ -4,7 +4,7 @@ import "./login.css";
 import "./league.css";
 import "./client-controls.css";
 
-import { ApiError, accountLabel, api, events, keyId, keyOf, parseAccountLine, type AccountView, type Ban, type Key, type LocaleOption, type Schedule, type Settings, type UpdateAccount } from "./api";
+import { ApiError, accountLabel, api, events, keyId, keyOf, parseAccountLine, type AccountView, type Ban, type Decay, type DecayObservation, type Key, type LocaleOption, type Schedule, type Settings, type UpdateAccount } from "./api";
 import { openLoginOverlay, type LoginOverlay } from "./login";
 import { LANGUAGES, applyStatic, asLang, en, errorText, fromBrowser, lang, localeTag, localizeRank, needsLanguageChoice, setLang, t, tierName, useLang, type Lang, type MessageKey } from "./i18n";
 import { $, closeMenu, contextMenu, esc, fragment, leave, modal, reducedMotion, toast } from "./dom";
@@ -14,11 +14,13 @@ import { watchTierNames } from "./fit";
 import { wireControlMotion } from "./motion";
 import { wireTooltips } from "./tooltips";
 import { failStartup, revealApp } from "./startup";
-import { checkUpdateNow, launchUpdate, showUpdateBanner, wireUpdates } from "./update";
+import { checkUpdateNow, wireUpdates } from "./update";
 import {
   APEX,
   TIER_ORDER,
-  canPlayWith,
+  duoEligibility,
+  rankObservation,
+  type DuoResult,
   compareRanks,
   emblem,
   isRanked,
@@ -35,22 +37,22 @@ type Sort = "rank" | "name" | "level" | "region";
 
 const state = {
   accounts: [] as AccountView[],
+  loadFailed: false,
   regions: [] as string[],
   locales: [] as LocaleOption[],
   mode: "lol" as Mode,
   view: "grid" as View,
   sort: "rank" as Sort,
+  tierFilter: null as string | null,
   search: "",
   regionFilter: "all",
   friendTier: "all",
   friendDivision: "I",
-  tierFilter: null as string | null,
   selected: null as string | null,
   pending: new Set<string>(),
   refreshing: false,
   refreshTotal: 0,
   refreshDone: 0,
-  copyStage: { id: "", count: 0 },
   settings: null as Settings | null,
   schedule: null as Schedule | null,
 };
@@ -87,6 +89,14 @@ function splitRiotId(name: string): [string, string] {
   return index < 0 ? [name.trim(), ""] : [name.slice(0, index).trim(), name.slice(index + 1).trim()];
 }
 
+function duoFor(account: AccountView): DuoResult | null {
+  if (state.mode !== "lol" || state.friendTier === "all") return null;
+  const friend = { tier: state.friendTier, division: state.friendDivision, lp: "" };
+  const server = state.regions.includes(account.regionDisplay) ? account.regionDisplay : null;
+  // Filter on the rank the card shows, however old it is.
+  return duoEligibility(account.lol, friend, server);
+}
+
 function visibleAccounts(): AccountView[] {
   const query = state.search.trim().toLowerCase();
   const list = state.accounts.filter((account) => {
@@ -96,10 +106,7 @@ function visibleAccounts(): AccountView[] {
     }
     if (state.regionFilter !== "all" && account.regionDisplay !== state.regionFilter) return false;
     if (state.tierFilter && normalizeTier(rank.tier) !== state.tierFilter) return false;
-    if (state.mode === "lol" && state.friendTier !== "all") {
-      return canPlayWith(rank, state.friendTier, state.friendDivision);
-    }
-    return true;
+    return duoFor(account) !== "outside";
   });
   const byName = (a: AccountView, b: AccountView) => accountLabel(a).localeCompare(accountLabel(b), "tr");
   const sorters: Record<Sort, (a: AccountView, b: AccountView) => number> = {
@@ -122,7 +129,10 @@ function historyLine(account: AccountView): string {
 }
 
 function cardSignature(account: AccountView, pending: boolean): string {
-  return JSON.stringify([account, state.mode, pending, lang(), banChip(account)]);
+  return JSON.stringify([
+    account, state.mode, pending, lang(), banChip(account), decayChip(account),
+    rankObservation(account, state.mode).status,
+  ]);
 }
 
 /** The suspension still in force; a timed one disappears once it ends. */
@@ -140,15 +150,103 @@ function banRemaining(until: number): string {
   return t("ban.minutes", { m: minutes });
 }
 
-const banEnd = (until: number): string =>
+const dateTime = (until: number): string =>
   new Date(until).toLocaleString(localeTag(), { dateStyle: "medium", timeStyle: "short" });
 
 function banChip(account: AccountView): string {
   const ban = activeBan(account);
   if (!ban) return "";
   const label = ban.until == null ? t("ban.permanent") : t("ban.chip", { time: banRemaining(ban.until) });
-  const detail = ban.until == null ? t("ban.permanent") : t("ban.until", { date: banEnd(ban.until) });
+  const detail = ban.until == null ? t("ban.permanent") : t("ban.until", { date: dateTime(ban.until) });
   return `<span class="chip chip-ban" data-tooltip="${esc(detail)}">${icon("alert", 11)}${esc(label)}</span>`;
+}
+
+const DAY_MS = 86_400_000;
+/** Tiers Riot decays for inactivity; it starts at Diamond. */
+const DECAY_TIERS = new Set(["Diamond", ...APEX]);
+/**
+ * Days a Flex rank can keep losing LP before it surely leaves Diamond, for a
+ * reading saved before the backend worked it out from the reported tier: all
+ * of Diamond is 400 LP, lost at 50 a day. Nothing else reports a Flex rank, so
+ * a Flex count out of days for longer is dropped rather than left red for good.
+ */
+const FLEX_DECAY_DAYS = 8;
+
+interface DecayLeft {
+  solo: number | null;
+  flex: number | null;
+  soonest: number;
+}
+
+/**
+ * Banked days left in each queue: what the League client last reported, minus
+ * one for every day since. Riot reports decay only to the signed-in account's
+ * client, so this is an estimate until the client is open on that account
+ * again, accurate to about a day (Riot's nightly check runs at its own hour).
+ */
+function decayLeft(account: AccountView, decay: Decay): DecayLeft | null {
+  const now = Date.now();
+  const elapsed = (readAt: number) => Math.max(0, Math.floor((now - readAt) / DAY_MS));
+  const flexElapsed = elapsed((decay.flexObservation ?? decay).readAt);
+  // A Solo/Duo rank OP.GG shows below Diamond since the reading can no longer
+  // decay (decay itself demotes out of Diamond). An OP.GG rank older than the
+  // reading is not trusted over it: OP.GG lags behind a promotion. Flex has no
+  // other source than the client, so it is only trusted for as long as decay
+  // could leave it in Diamond.
+  const solo = rankOf(account, "lol");
+  const provenance = account.rankProvenance;
+  const rankAt = provenance?.sourceUpdatedAt ?? provenance?.fetchedAt ?? 0;
+  const soloDecays = lastRead(decay) > rankAt || !isRanked(solo) || DECAY_TIERS.has(normalizeTier(solo.tier));
+  const result = {
+    solo: soloDecays && decay.solo != null ? Math.max(0, decay.solo - elapsed(decay.readAt)) : null,
+    flex: decay.flex != null && flexElapsed - decay.flex <= (decay.flexDecayLimit ?? FLEX_DECAY_DAYS)
+      ? Math.max(0, decay.flex - flexElapsed) : null,
+  };
+  const known = [result.solo, result.flex].filter((days): days is number => days != null);
+  return known.length ? { ...result, soonest: Math.min(...known) } : null;
+}
+
+/** When the League client last reported this reading; older saves only know when it changed. */
+const lastRead = (observation: DecayObservation): number =>
+  Math.max(observation.readAt, observation.seenAt);
+
+/** Explain the countdown: what each queue has left, how decay works and how fresh the count is. */
+function decayDetail(decay: Decay, left: DecayLeft): string {
+  const queues = [
+    left.solo == null ? "" : t("decay.solo", { d: left.solo }),
+    left.flex == null ? "" : t("decay.flex", { d: left.flex }),
+  ].filter(Boolean).join(" · ");
+  const observation = left.flex === left.soonest && left.solo !== left.soonest
+    ? decay.flexObservation ?? decay : decay;
+  return [
+    t("decay.banked", { queues }),
+    t("decay.rules", { diamond: tierName("Diamond"), master: tierName("Master") }),
+    t("decay.read", { date: dateTime(lastRead(observation)) }),
+  ].join("\n");
+}
+
+function decayChip(account: AccountView): string {
+  if (state.mode !== "lol" || !account.decay) return "";
+  const left = decayLeft(account, account.decay);
+  if (!left) return "";
+  const decaying = left.soonest === 0;
+  const urgency = decaying ? " is-decaying" : left.soonest <= 3 ? " is-soon" : "";
+  const label = decaying ? t("decay.now") : t("decay.chip", { d: left.soonest });
+  return `<span class="chip chip-decay${urgency}" data-tooltip="${esc(decayDetail(account.decay, left))}">${icon("clock", 11)}${esc(label)}</span>`;
+}
+
+/** Where the rank comes from and when, in the rank's tooltip rather than on the card. */
+function rankTooltip(account: AccountView): string {
+  const { status, source, sourceAt, fetchedAt } = rankObservation(account, state.mode);
+  const label = status === "rate_limited" ? t("rank.limited")
+    : status === "unavailable" && normalizeTier(rankOf(account, state.mode).tier) !== "Error" ? t("rank.error")
+    : status === "stale" ? t("rank.stale") : "";
+  return [
+    label,
+    source,
+    sourceAt && t("rank.asOf", { date: dateTime(sourceAt) }),
+    fetchedAt && t("rank.checked", { date: dateTime(fetchedAt) }),
+  ].filter(Boolean).join("\n");
 }
 
 function cardInner(account: AccountView, pending: boolean): string {
@@ -167,6 +265,8 @@ function cardInner(account: AccountView, pending: boolean): string {
           <span class="chip chip-region">${esc(account.regionDisplay)}</span>
           ${account.level ? `<span class="chip chip-level">${esc(t("card.level"))} <b>${esc(account.level)}</b></span>` : ""}
           ${banChip(account)}
+          ${decayChip(account)}
+          ${account.description ? `<span class="chip chip-note" tabindex="0" data-tooltip="${esc(account.description)}" aria-label="${esc(account.description)}">${icon("info", 12)}</span>` : ""}
           <span class="acc-id" data-tooltip="${esc(t("card.accountId"))}">${icon("users", 12)}${esc(account.accountId)}</span>
         </div>
       </div>
@@ -178,16 +278,15 @@ function cardInner(account: AccountView, pending: boolean): string {
       ${!account.name || account.riotIdNotFound ? `
       <div class="rank-notice${account.riotIdNotFound ? " rank-not-found" : ""}">${esc(t(account.name ? "card.riotIdNotFound" : "card.noRiotId"))}</div>
       <button class="rank-edit" data-act="edit">${esc(t(account.name ? "card.updateRiotId" : "card.addRiotId"))}</button>` : `
-      <div class="rank-line"><span class="rank-name">${esc(rankLabel(rank))}</span></div>
+      <div class="rank-line"><span class="rank-name" data-tooltip="${esc(rankTooltip(account))}">${esc(rankLabel(rank))}</span></div>
       ${lp}
       <div class="lp-bar${APEX.has(tier) ? " apex" : ""}"><span style="--p:${lpProgress(rank)}"></span></div>
       `}
       </div>
     </div>
     ${account.name && !account.riotIdNotFound ? `<div class="history">${historyLine(account)}</div>` : ""}
-    ${account.description ? `<p class="desc" data-tooltip="${esc(account.description)}">${esc(account.description)}</p>` : `<p class="desc desc-empty"></p>`}
     <div class="card-actions">
-      <button class="btn btn-play" data-act="login" data-tooltip="${esc(t("card.loginTitle"))}">${icon("login", 15)}${esc(t("card.login"))}</button>
+      <button class="btn btn-play" data-act="login">${icon("login", 15)}${esc(t("card.login"))}</button>
     </div>`;
 }
 
@@ -214,13 +313,17 @@ function updateCard(element: HTMLElement, account: AccountView): void {
   }
 }
 
+/** The running version, from the backend at boot; Settings shows it. */
+let appVersion = "";
 let firstRender = true;
 
 function renderAccounts(): void {
   const container = $("#accounts");
-  const list = visibleAccounts();
+  const list = state.loadFailed ? [] : visibleAccounts();
+  $("#load-error").hidden = !state.loadFailed;
+  $<HTMLButtonElement>("#open-add").disabled = state.loadFailed;
+  $("#account-count").hidden = state.loadFailed;
   $("#account-count").textContent = t("page.count", { shown: list.length, total: state.accounts.length });
-  $("#clear-filters").hidden = !state.search && state.regionFilter === "all" && !state.tierFilter && (state.mode === "tft" || state.friendTier === "all");
   const existing = new Map<string, HTMLElement>();
   container.querySelectorAll<HTMLElement>(":scope > .card").forEach((element) => {
     existing.set(element.dataset.key ?? "", element);
@@ -259,13 +362,16 @@ function renderAccounts(): void {
   firstRender = false;
 
   const empty = $("#empty");
-  empty.hidden = list.length > 0;
-  if (!list.length) {
+  empty.hidden = state.loadFailed || list.length > 0;
+  if (!empty.hidden) {
     const noAccounts = state.accounts.length === 0;
     empty.innerHTML = `
       <div class="empty-art"><img src="/league/icons/empty-poro.svg" width="88" height="88" alt="" /></div>
       <h2>${t(noAccounts ? "empty.noneTitle" : "empty.noMatchTitle")}</h2>
       <p>${t(noAccounts ? "empty.noneText" : "empty.noMatchText")}</p>
+      ${noAccounts && state.settings ? `<p class="client-detection">${state.settings.riotClientFound
+        ? t("empty.clientFound")
+        : `${t("settings.clientMissing")} ${t("empty.clientHelp")}`}</p>` : ""}
       ${
         noAccounts
           ? `<button class="btn btn-primary" data-empty="add">${icon("plus")} ${t("side.add")}</button>`
@@ -274,27 +380,21 @@ function renderAccounts(): void {
   }
 }
 
-// ---------------------------------------------------------------- sidebar
+// ---------------------------------------------------------------- tier filter
 
+/** The tiers that have accounts, as crests: a click filters to that tier, a second click clears it. */
 function renderDistribution(): void {
   const counts = new Map<string, number>();
-  state.accounts.forEach((account) => {
+  for (const account of state.accounts) {
     const tier = normalizeTier(rankOf(account, state.mode).tier);
     counts.set(tier, (counts.get(tier) ?? 0) + 1);
-  });
-  const tiers = TIER_ORDER.filter((tier) => counts.get(tier) || (tier !== "Error" && tier !== "Unranked"));
-  const max = Math.max(1, ...counts.values());
-  const root = $("#distribution");
-  root.innerHTML = tiers
+  }
+  $("#distribution").innerHTML = TIER_ORDER.filter((tier) => counts.has(tier))
     .map((tier) => {
-      const count = counts.get(tier) ?? 0;
-      const colors = palette(tier);
       const active = state.tierFilter === tier;
-      return `<button class="dist-row${active ? " active" : ""}${count ? "" : " zero"}" data-tier="${tier}" aria-pressed="${active}" style="--tier:${colors.base};--w:${count / max}" ${count ? "" : "disabled"}>
-        <span class="dist-emblem">${emblem(tier, 20, state.mode)}</span>
-        <span class="dist-name">${tierName(tier)}</span>
-        <span class="dist-bar"><span></span></span>
-        <span class="dist-count">${count}</span>
+      const label = `${tierName(tier)} (${counts.get(tier) ?? 0})`;
+      return `<button class="dist-row${active ? " active" : ""}" data-tier="${tier}" aria-pressed="${active}" aria-label="${esc(label)}" data-tooltip="${esc(label)}">
+        <span class="dist-emblem">${emblem(tier, 24, state.mode)}</span>
       </button>`;
     })
     .join("");
@@ -313,6 +413,7 @@ function renderControls(): void {
   accounts.classList.toggle("grid", state.view === "grid");
   accounts.classList.toggle("list", state.view === "list");
   $("#friend-wrap").classList.toggle("collapsed", state.mode !== "lol");
+  $("#friend-wrap").inert = state.mode !== "lol";
   $<HTMLSelectElement>("#sort").value = state.sort;
 }
 
@@ -336,18 +437,57 @@ function upsert(account: AccountView): void {
 const describe = (error: unknown): string =>
   error instanceof ApiError ? errorText(error.code, error.detail) : errorText("unknown", String(error));
 
-async function guard<T>(work: () => Promise<T>, failTitle: MessageKey): Promise<{ ok: true; value: T } | { ok: false }> {
+async function retryLoad(): Promise<void> {
+  const button = $<HTMLButtonElement>("#retry-load");
+  if (button.disabled || !state.loadFailed) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  const hint = $("#load-error p");
+  hint.textContent = "";
+  try {
+    state.accounts = await api.retryLoadAccounts();
+    state.loadFailed = false;
+    render();
+    if (document.activeElement === document.body || document.activeElement === button) {
+      $(state.accounts.length ? "#search" : "#open-add").focus();
+    }
+  } catch {
+    hint.dataset.i18n = "load.failedAgain";
+    hint.textContent = t("load.failedAgain");
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    if (state.loadFailed && document.activeElement === document.body) button.focus();
+  }
+}
+
+async function guard<T>(
+  work: () => Promise<T>, failTitle: MessageKey, form?: HTMLElement,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  form?.querySelector(".form-error")?.remove();
   try {
     return { ok: true, value: await work() };
   } catch (error) {
-    toast("error", t(failTitle), describe(error), 5000);
+    // Backend details may include paths or account identifiers. Show only translated copy.
+    const reason = error instanceof ApiError && !["unknown", "save_failed"].includes(error.code)
+      ? errorText(error.code) : "";
+    if (form) {
+      const note = fragment(`<div class="inline-error form-error" role="alert">${icon("alert", 16)}<span></span></div>`);
+      $("span:last-child", note).textContent = reason || t(failTitle);
+      const body = form.querySelector(".modal-body");
+      if (body) body.after(note);
+      else form.append(note);
+      note.scrollIntoView({ block: "nearest" });
+    } else {
+      toast("error", t(failTitle), reason, 5000);
+    }
     return { ok: false };
   }
 }
 
 async function copyId(account: AccountView): Promise<void> {
   if ((await guard(() => api.copyAccountId(keyOf(account)), "toast.copyFailed")).ok) {
-    toast("success", t("toast.idCopied"), account.accountId);
+    toast("success", t("toast.idCopied"));
   }
 }
 
@@ -360,7 +500,7 @@ async function copyUsername(account: AccountView): Promise<void> {
     toast("error", t("toast.copyFailed"));
     return;
   }
-  toast("success", t("toast.usernameCopied"), account.accountId);
+  toast("success", t("toast.usernameCopied"));
 }
 
 /// Copy the account's `Name#TAG`. A Riot ID is public information, so like the
@@ -373,7 +513,7 @@ async function copyRiotId(account: AccountView): Promise<void> {
     toast("error", t("toast.copyFailed"));
     return;
   }
-  toast("success", t("toast.riotIdCopied"), riotId);
+  toast("success", t("toast.riotIdCopied"));
 }
 
 async function copyPassword(account: AccountView): Promise<void> {
@@ -384,13 +524,15 @@ async function copyPassword(account: AccountView): Promise<void> {
 let loginBusy = false;
 let activeLogin: LoginOverlay | null = null;
 
-/** Ask before closing an open League client/match that belongs to another account. */
+/** Ask before closing an open League/TFT client or match that belongs to another account. */
 async function confirmCloseLeague(account: AccountView, inGame: boolean): Promise<boolean> {
   const answer = await modal({
     title: t(inGame ? "login.inGameTitle" : "login.closeTitle"),
     body: `<div class="warning${inGame ? " danger" : ""}">${icon("alert", 18)}<p>${esc(
       t(inGame ? "login.inGameText" : "login.closeText", { name: accountLabel(account) }),
     )}</p></div>`,
+    // Standalone TFT does not report in-match state, so Enter always cancels rather than closing an active client.
+    defaultValue: "cancel",
     actions: [
       { label: t("common.cancel"), value: "cancel" },
       { label: t("login.closeConfirm"), value: "close", kind: inGame ? "danger" : "primary" },
@@ -404,7 +546,7 @@ async function confirmBannedLogin(account: AccountView, ban: Ban): Promise<boole
   const name = accountLabel(account);
   const text = ban.until == null
     ? t("ban.permanentText", { name })
-    : t("ban.text", { name, date: banEnd(ban.until), time: banRemaining(ban.until) });
+    : t("ban.text", { name, date: dateTime(ban.until), time: banRemaining(ban.until) });
   const answer = await modal({
     title: t("ban.title"),
     body: `<div class="warning danger">${icon("alert", 18)}<p>${esc(text)}</p></div>`,
@@ -459,12 +601,12 @@ async function runLogin(account: AccountView, closeRunning = false, launchBanned
   try {
     const result = await api.login(key, state.mode === "tft", closeRunning, launchBanned);
     if (result === "signedIn") {
-      overlay.succeed(t("login.success"), launching ? t("toast.gameLaunched") : accountLabel(account));
+      overlay.succeed(t("login.success"));
     } else if (result === "alreadySignedIn") {
-      overlay.succeed(t("toast.alreadySignedIn"), launching ? t("toast.gameLaunched") : accountLabel(account));
+      overlay.succeed(t("toast.alreadySignedIn"));
     } else if (result === "typed") {
       if (viaRiot) overlay.finishInClient();
-      else overlay.succeed(t("toast.loggedIn"), accountLabel(account));
+      else overlay.succeed(t("toast.loggedIn"));
     }
   } catch (error) {
     if (error instanceof ApiError && error.code === "login_cancelled") {
@@ -473,7 +615,7 @@ async function runLogin(account: AccountView, closeRunning = false, launchBanned
       // Riot reported the ban after sign-in; the game was not started.
       const until = Number(error.detail) || null;
       overlay.fail(
-        until == null ? t("ban.stoppedPermanent") : t("ban.stopped", { date: banEnd(until), time: banRemaining(until) }),
+        until == null ? t("ban.stoppedPermanent") : t("ban.stopped", { date: dateTime(until), time: banRemaining(until) }),
         t("ban.title"),
       );
     } else if (error instanceof ApiError && error.code === "league_running") {
@@ -651,7 +793,7 @@ async function editAccount(account: AccountView): Promise<void> {
         skipProfileUpdate,
       };
       const updated = await guard(() => api.updateAccount(keyOf(account), input),
-        "toast.saveFailed",
+        "toast.saveFailed", root,
       );
       if (!updated.ok) return false;
       upsert(updated.value);
@@ -684,7 +826,7 @@ async function deleteAccount(account: AccountView): Promise<void> {
   state.accounts = state.accounts.filter((candidate) => keyId(keyOf(candidate)) !== id);
   if (state.selected === id) state.selected = null;
   render();
-  toast("success", t("toast.deleted"), accountLabel(account));
+  toast("success", t("toast.deleted"));
 }
 
 function openMenu(account: AccountView, x: number, y: number): void {
@@ -704,7 +846,7 @@ function openMenu(account: AccountView, x: number, y: number): void {
 }
 
 async function refreshAll(force = false): Promise<void> {
-  if (state.refreshing || state.schedule?.running) return;
+  if (state.loadFailed || state.refreshing || state.schedule?.running) return;
   state.refreshing = true;
   state.refreshTotal = 0;
   state.refreshDone = 0;
@@ -750,7 +892,8 @@ function renderSchedule(): void {
   }
   root.classList.toggle("off", !schedule?.enabled && !running);
   root.classList.toggle("running", running);
-  root.disabled = running;
+  root.disabled = state.loadFailed || running;
+  $<HTMLButtonElement>("#rank-save-error button").disabled = root.disabled;
   root.setAttribute("aria-busy", String(running));
   $(".ladder-update-label", root).textContent = label;
   $(".ladder-update-time", root).textContent = time;
@@ -759,14 +902,26 @@ function renderSchedule(): void {
 /** Interface size presets in percent; the backend zooms the window and resizes it with them. */
 const UI_SCALES = [80, 90, 100, 110, 125, 150, 175, 200];
 
+let settingsOpen = false;
+
 async function openSettings(): Promise<void> {
+  if (settingsOpen) return;
+  settingsOpen = true;
+  try {
+    await openSettingsModal();
+  } finally {
+    settingsOpen = false;
+  }
+}
+
+async function openSettingsModal(): Promise<void> {
   const loaded = await guard(() => api.getSettings(), "toast.settingsFailed");
   if (!loaded.ok) return;
   const current = loaded.value;
   const languageOptions = LANGUAGES.map(
     (language) => `<option value="${language.code}"${language.code === lang() ? " selected" : ""}>${esc(language.name)}</option>`,
   ).join("");
-  const percent = new Intl.NumberFormat(lang(), { style: "percent" });
+  const percent = new Intl.NumberFormat(localeTag(), { style: "percent" });
   // Keep a size set outside the presets (edited settings file) selectable.
   const scaleOptions = [...new Set([...UI_SCALES, current.uiScale])]
     .sort((a, b) => a - b)
@@ -794,17 +949,6 @@ async function openSettings(): Promise<void> {
         ${toggle("startMinimized", current.startMinimized, t("settings.minimized"), t("settings.minimizedHint"))}
       </section>
       <section class="settings-section">
-        <h3>${esc(t("settings.updates"))}</h3>
-        ${toggle("autoUpdate", current.autoUpdate, t("settings.autoUpdate"), t("settings.autoUpdateHint"))}
-        <div class="update-row">
-          <span>${esc(t("settings.version", { version: $("#version").textContent?.replace(/^v/, "") ?? "" }))}</span>
-          <span class="update-result"></span>
-          <button type="button" class="btn btn-ghost" data-check-update>${icon("refresh-cw", 14)}${esc(t("settings.checkNow"))}</button>
-        </div>
-      </section>
-      </div>
-      <div class="settings-col">
-      <section class="settings-section">
         <h3>${esc(t("settings.refresh"))}</h3>
         ${toggle("autoRefresh", current.autoRefresh, t("settings.autoRefresh"))}
         <div class="interval-row">
@@ -813,6 +957,8 @@ async function openSettings(): Promise<void> {
           <label class="interval-input"><input name="intervalMinutes" type="number" min="5" max="1440" step="5" value="${current.intervalMinutes}"/><span>${esc(t("settings.minutes"))}</span></label>
         </div>
       </section>
+      </div>
+      <div class="settings-col">
       <section class="settings-section">
         <h3>${esc(t("settings.login"))}</h3>
         <label class="radio-row"><input type="radio" name="loginMethod" value="riot" ${current.loginMethod === "riot" ? "checked" : ""}/>
@@ -821,7 +967,27 @@ async function openSettings(): Promise<void> {
           <span class="toggle-text"><strong>${esc(t("settings.methodPrevious"))}</strong><span>${esc(t("settings.methodPreviousHint"))}</span></span></label>
         ${toggle("launchGame", current.launchGame, t("settings.launchGame"), t("settings.launchGameHint"))}
       </section>
+      <section class="settings-section">
+        <h3>${esc(t("settings.updates"))}</h3>
+        ${toggle("autoUpdate", current.autoUpdate, t("settings.autoUpdate"), t("settings.autoUpdateHint"))}
+        <div class="update-row">
+          <span>${esc(t("settings.version", { version: appVersion }))}</span>
+          <span class="update-result"></span>
+          <button type="button" class="btn btn-ghost" data-check-update>${icon("refresh-cw", 14)}${esc(t("settings.checkNow"))}</button>
+        </div>
+      </section>
       </div>
+      <section class="settings-section settings-footer-section">
+        <h3>${esc(t("settings.data"))}</h3>
+        <div class="settings-tools">
+          ${state.loadFailed ? "" : `
+          <button type="button" class="btn btn-ghost" data-tool="import">${icon("download", 14)}${esc(t("side.import"))}</button>
+          <button type="button" class="btn btn-ghost" data-tool="export">${icon("upload", 14)}${esc(t("side.export"))}</button>`}
+          <button type="button" class="btn btn-ghost" data-tool="logs">${icon("folder-open", 14)}${esc(t("side.logs"))}</button>
+          <button type="button" class="btn btn-ghost" data-tool="shortcuts">${icon("keyboard", 14)}${esc(t("side.shortcuts"))}</button>
+        </div>
+        <p class="settings-tool-result" role="status" hidden></p>
+      </section>
       </div>`,
     actions: [
       { label: t("common.cancel"), value: "cancel" },
@@ -838,9 +1004,26 @@ async function openSettings(): Promise<void> {
         launchGame.disabled = !riot;
         launchGame.closest(".toggle-row")?.classList.toggle("disabled", !riot);
       };
+      const toolResult = $<HTMLElement>(".settings-tool-result", root);
+      const showToolResult = (kind: "success" | "error", text: string) => {
+        toolResult.dataset.kind = kind;
+        toolResult.textContent = text;
+        toolResult.hidden = !text;
+        if (text) toolResult.scrollIntoView({ block: "nearest" });
+      };
       root.addEventListener("click", (event) => {
         const check = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-check-update]");
         if (check) void checkUpdateNow(check, $(".update-result", root));
+        // Tools open over Settings, so unsaved changes survive them.
+        const tool = (event.target as HTMLElement).closest<HTMLElement>("[data-tool]")?.dataset.tool;
+        if (tool === "import") void importData(showToolResult);
+        if (tool === "export") void exportData(showToolResult);
+        if (tool === "logs") {
+          void guard(() => api.openLogsFolder(), "toast.logsFailed").then((res) => {
+            if (!res.ok) showToolResult("error", t("toast.logsFailed"));
+          });
+        }
+        if (tool === "shortcuts") showShortcuts();
         const preset = (event.target as HTMLElement).closest<HTMLElement>("[data-interval]");
         if (preset) {
           interval.value = preset.dataset.interval ?? "30";
@@ -867,7 +1050,7 @@ async function openSettings(): Promise<void> {
             autoUpdate: checked("autoUpdate"),
             uiScale: Number($<HTMLSelectElement>('[name="uiScale"]', root).value),
           }),
-        "toast.settingsFailed",
+        "toast.settingsFailed", root,
       );
       if (!saved.ok) return false;
       state.settings = saved.value;
@@ -882,7 +1065,7 @@ async function openSettings(): Promise<void> {
 // ---------------------------------------------------------------- add drawer
 
 function openAddDrawer(tab: "single" | "multi" = "single"): void {
-  if (document.querySelector(".drawer-overlay")) return;
+  if (state.loadFailed || document.querySelector(".drawer-overlay")) return;
   const regionOptions = state.regions
     .map((region) => `<option${region === lastRegion() ? " selected" : ""}>${esc(region)}</option>`)
     .join("");
@@ -933,7 +1116,7 @@ function openAddDrawer(tab: "single" | "multi" = "single"): void {
             <label class="field"><span>${t("add.multiRegion")}</span><div class="select-wrap full"><select name="region">${regionOptions}</select></div></label>
             <label class="field"><span>${t("edit.locale")}</span>
               <div class="select-wrap full"><select name="locale">${localeOptionsHtml(lastLocale())}</select></div></label>
-            <button class="btn btn-primary btn-block" type="submit">${icon("users")} ${t("add.multiSubmit")}</button>
+            <button class="btn btn-primary btn-block" type="submit">${icon("plus")} ${t("add.multiSubmit")}</button>
           </form>
         </div>
       </aside>
@@ -1011,7 +1194,7 @@ function openAddDrawer(tab: "single" | "multi" = "single"): void {
           locale: value("locale") || null,
           skipProfileUpdate: single.querySelector<HTMLInputElement>('[name="skipProfileUpdate"]')?.checked ?? false,
         }),
-      "toast.addFailed",
+      "toast.addFailed", single,
     );
     button.disabled = false;
     if (!added.ok) return;
@@ -1021,7 +1204,7 @@ function openAddDrawer(tab: "single" | "multi" = "single"): void {
     single.reset();
     $<HTMLSelectElement>('[name="region"]', single).value = lastRegion();
     $<HTMLInputElement>('[name="accountId"]', single).focus();
-    toast("success", t("toast.added"), added.value.name ? t("toast.addedText", { name: added.value.name }) : added.value.accountId);
+    toast("success", t("toast.added"));
   });
 
   const multi = $<HTMLFormElement>('[data-panel="multi"]', overlay);
@@ -1043,7 +1226,7 @@ function openAddDrawer(tab: "single" | "multi" = "single"): void {
     textarea.readOnly = true;
     regionSelect.disabled = true;
     try {
-      const response = await guard(() => api.multiAdd(text, region, locale || null), "toast.multiFailed");
+      const response = await guard(() => api.multiAdd(text, region, locale || null), "toast.multiFailed", multi);
       if (!response.ok) return;
       const result = response.value;
       const lines = text.split("\n");
@@ -1109,7 +1292,7 @@ function rememberLocale(locale: string): void {
 
 // ---------------------------------------------------------------- side actions
 
-async function exportData(): Promise<void> {
+async function exportData(onResult?: (kind: "success" | "error", text: string) => void): Promise<void> {
   const answer = await modal({
     title: t("export.title"),
     body: `<div class="warning">${icon("alert", 18)}<p>${t("export.warning")}</p></div>`,
@@ -1122,26 +1305,37 @@ async function exportData(): Promise<void> {
   });
   if (answer !== "export") return;
   const path = await guard(() => api.exportData(t("export.dialog")), "toast.exportFailed");
-  if (path.ok && path.value) toast("success", t("toast.exported"), path.value, 4500);
+  if (!path.ok) {
+    onResult?.("error", t("toast.exportFailed"));
+    return;
+  }
+  if (path.value) {
+    toast("success", t("toast.exported"));
+    onResult?.("success", t("toast.exported"));
+  }
 }
 
-async function importData(): Promise<void> {
+async function importData(onResult?: (kind: "success" | "error", text: string) => void): Promise<void> {
   const response = await guard(() => api.importData(t("import.dialog")), "toast.importFailed");
-  if (!response.ok || !response.value) return;
+  if (!response.ok) {
+    onResult?.("error", t("toast.importFailed"));
+    return;
+  }
+  if (!response.value) return;
   const result = response.value;
   state.accounts = await api.listAccounts();
   render();
-  toast(
-    "success",
-    t("toast.imported", { count: result.added }),
-    result.skipped ? t("toast.importSkipped", { count: result.skipped }) : "",
-  );
+  const title = t("toast.imported", { count: result.added });
+  const detail = result.skipped ? t("toast.importSkipped", { count: result.skipped }) : "";
+  toast("success", title, detail);
+  onResult?.("success", detail ? `${title} ${detail}` : title);
 }
 
 function showShortcuts(): void {
   const rows: [string, string][] = [
     ["Ctrl + Shift + V", t("sc.login")],
-    ["Ctrl + C", t("sc.copy")],
+    ["Ctrl + C", t("card.copyId")],
+    ["Ctrl + Shift + C", t("card.copyPassword")],
     ["Delete", t("sc.delete")],
     ["↑ ↓ / ← →", t("sc.nav")],
     ["Ctrl + F", t("sc.search")],
@@ -1292,7 +1486,6 @@ async function changeLanguage(next: Lang): Promise<boolean> {
 // ---------------------------------------------------------------- wiring
 
 function wire(): void {
-  $("#clear-filters").addEventListener("click", clearFilters);
   document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
     button.addEventListener("click", () => setMode(button.dataset.mode as Mode));
   });
@@ -1338,6 +1531,8 @@ function wire(): void {
   });
 
   $("#schedule").addEventListener("click", () => void refreshAll());
+  $("#rank-save-error button").addEventListener("click", () => void refreshAll());
+  $("#retry-load").addEventListener("click", () => void retryLoad());
   $("#open-add").addEventListener("click", () => openAddDrawer());
   // Inyecta el botón "LoL Remote" en la barra lateral junto al resto de acciones
   const settingsBtn = document.querySelector<HTMLButtonElement>('[data-action="settings"]');
@@ -1363,10 +1558,7 @@ function wire(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-action]").forEach((button) => {
     button.addEventListener("click", () => {
       const action = button.dataset.action;
-      if (action === "import") void importData();
-      if (action === "export") void exportData();
-      if (action === "logs") void guard(() => api.openLogsFolder(), "toast.logsFailed");
-      if (action === "shortcuts") showShortcuts();
+      if (action === "remote") void openRemoteModal();
       if (action === "settings") void openSettings();
     });
   });
@@ -1424,8 +1616,8 @@ function wire(): void {
 function clearFilters(): void {
   state.search = "";
   state.regionFilter = "all";
-  state.friendTier = "all";
   state.tierFilter = null;
+  state.friendTier = "all";
   $<HTMLInputElement>("#search").value = "";
   $<HTMLSelectElement>("#region-filter").value = "all";
   $<HTMLSelectElement>("#friend-tier").value = "all";
@@ -1459,7 +1651,7 @@ function moveSelection(step: number, columns: boolean): void {
   if (!cards.length) return;
   let index = cards.findIndex((card) => card.dataset.key === state.selected);
   let delta = step;
-  if (columns && state.view === "grid" && cards.length > 1) {
+  if (columns && cards.length > 1) {
     const top = cards[0].getBoundingClientRect().top;
     const perRow = cards.filter((card) => Math.abs(card.getBoundingClientRect().top - top) < 4).length;
     delta = step * perRow;
@@ -1513,12 +1705,10 @@ function onKeyDown(event: KeyboardEvent): void {
     }
     return;
   }
+  // The password has its own chord: a repeated Ctrl+C must never turn into it.
   if (ctrl && key === "c" && selected && !window.getSelection()?.toString()) {
     event.preventDefault();
-    const id = state.selected ?? "";
-    if (state.copyStage.id !== id) state.copyStage = { id, count: 0 };
-    void (state.copyStage.count % 2 === 0 ? copyId(selected) : copyPassword(selected));
-    state.copyStage.count++;
+    void (event.shiftKey ? copyPassword(selected) : copyId(selected));
     return;
   }
   if (event.key === "Delete" && selected) {
@@ -1539,7 +1729,8 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.key in arrows) {
     event.preventDefault();
     const [step, columns] = arrows[event.key];
-    moveSelection(step, columns && state.view === "grid");
+    // Up and down move a whole row in both views: the list also pairs accounts.
+    moveSelection(step, columns);
   }
 }
 
@@ -1596,7 +1787,8 @@ async function wireEvents(): Promise<void> {
     renderAccounts();
   });
   await events.onRefreshDone(({ error, exclusive }) => {
-    if (error) toast("error", t("toast.ranksSaveFailed"), describe(new ApiError(error.code, error.detail)), 5000);
+    // A single-account success must not erase a failed full save.
+    if (error || exclusive) $("#rank-save-error").hidden = !error;
     // Only a full refresh ends the progress state; single-account refreshes
     // (after adding or renaming) may finish while it is still running.
     // Success is silent: the cards and the header countdown already show it.
@@ -1609,10 +1801,6 @@ async function wireEvents(): Promise<void> {
 }
 
 const IN_TAURI = "__TAURI_INTERNALS__" in window;
-
-/** An update restart waits while the user is doing something. */
-const uiBusy = (): boolean =>
-  Boolean(activeLogin || state.refreshing || document.querySelector(".overlay, .drawer-overlay, .login-overlay, .menu, .is-open"));
 
 /** Dev-only: `?scene=` opens a screen with demo data (used for README screenshots). */
 function runDemoScene(): void {
@@ -1632,7 +1820,6 @@ function runDemoScene(): void {
     if (scene === "login") void login(byName("Hextech"));
     // The mock bans Kebab Enjoyer: logging in asks first, with the time left.
     if (scene === "banned") void login(byName("Kebab"));
-    if (scene === "update") showUpdateBanner({ version: "3.1.0", name: "v3.1.0", url: "", notes: "", publishedAt: "" }, true);
     if (scene === "menu") {
       const card = document.querySelector<HTMLElement>("#accounts > .card:nth-child(2)")!;
       const rect = card.getBoundingClientRect();
@@ -1659,6 +1846,7 @@ async function start(): Promise<void> {
   wire();
   const boot = await api.bootstrap();
   state.accounts = boot.accounts;
+  state.loadFailed = Boolean(boot.loadError);
   state.regions = boot.regions;
   state.locales = boot.locales;
   state.settings = boot.settings;
@@ -1676,17 +1864,15 @@ async function start(): Promise<void> {
     // settings file so the record survives the next cache rebuild.
     void guard(() => api.setUiLanguage(lang()), "toast.settingsFailed");
   }
-  $("#version").textContent = `v${boot.version}`;
+  appVersion = boot.version;
   render();
-  if (boot.loadError) toast("error", t("toast.loadFailed"), errorText(boot.loadError.code, boot.loadError.detail), 8000);
   if (!boot.loggingAvailable) toast("info", t("toast.noLogging"), t("toast.noLoggingText"));
-  await Promise.all([wireEvents(), wireUpdates({ busy: uiBusy }), IN_TAURI ? wireWindow() : Promise.resolve()]);
+  await Promise.all([wireEvents(), wireUpdates(), IN_TAURI ? wireWindow() : Promise.resolve()]);
   renderSchedule();
   setInterval(renderSchedule, 1000);
   // Cards only rebuild when their signature changes, e.g. "Updated" turning stale.
   setInterval(renderAccounts, 30_000);
-  // An update found at launch shows the update screen instead of the app.
-  if (!(await launchUpdate(revealApp))) await revealApp();
+  await revealApp();
   // First run: ask the user before anything else, in a language they chose.
   if (needsLanguageChoice()) await welcomeLanguage();
   if (!IN_TAURI && import.meta.env.DEV) runDemoScene();

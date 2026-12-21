@@ -21,6 +21,7 @@ use tungstenite::{Message, WebSocket};
 fn command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command
+        .env_remove("ELECTRON_RUN_AS_NODE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -48,14 +49,36 @@ fn launch_error(error: &io::Error, fallback: LoginError) -> LoginError {
     }
 }
 
-fn start_service(path: &Path, headless: bool, kept: &[OsString]) -> Result<(), LoginError> {
-    let mut process = command(path);
-    if headless {
-        process.arg("--headless");
+/// Spawn a long-lived Riot process detached from any kill-on-close parent Job
+/// Object (such as a dev runner or launcher) so terminating LeagueAccounts
+/// never kills Riot Client or an active League/TFT session. Falls back to the
+/// normal spawn if the parent job forbids breakaway (`ERROR_ACCESS_DENIED`).
+fn spawn_detached(path: &Path, args: &[OsString]) -> io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut breakaway = command(path);
+        breakaway
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        match breakaway.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(err) => return Err(err),
+        }
     }
-    process
-        .args(kept)
-        .spawn()
+    command(path).args(args).spawn()
+}
+
+fn start_service(path: &Path, headless: bool, kept: &[OsString]) -> Result<(), LoginError> {
+    let mut args = Vec::with_capacity(kept.len() + usize::from(headless));
+    if headless {
+        args.push(OsString::from("--headless"));
+    }
+    args.extend(kept.iter().cloned());
+    spawn_detached(path, &args)
         .map(|_| ())
         .map_err(|error| launch_error(&error, LoginError::LaunchFailed))
 }
@@ -392,7 +415,7 @@ impl Renderer {
         let restored = self.normal.as_ref().is_some_and(|(path, args, endpoint)| {
             LocalApi::read().is_some_and(|api| {
                 &api.base == endpoint && api.session() != Session::Unknown(Reason::AuthUnavailable)
-            }) && command(path).args(args).spawn().is_ok()
+            }) && spawn_detached(path, args).is_ok()
         });
         if !restored {
             (self.service_start)(&self.service, false, &self.service_args)?;
@@ -424,12 +447,60 @@ impl Drop for Renderer {
 }
 
 pub(super) fn auth_result(value: &str) -> Result<(), LoginError> {
-    match value {
-        "pending" | "success" | "verification" => Ok(()),
-        "captcha_rejected" => Err(LoginError::CaptchaRejected),
-        "rate_limited" => Err(LoginError::RateLimited),
-        "rejected" => Err(LoginError::AuthRejected),
-        _ => Err(LoginError::RendererFailed),
+    let reason = match value {
+        "pending" | "success" | "verification" => return Ok(()),
+        "captcha_rejected" => return Err(LoginError::CaptchaRejected),
+        "captcha_error" => {
+            logging::record(Event::AuthFailed, Reason::AuthCaptchaError);
+            return Err(LoginError::CaptchaRejected);
+        }
+        "captcha_expired" => {
+            logging::record(Event::AuthFailed, Reason::AuthCaptchaExpired);
+            return Err(LoginError::CaptchaRejected);
+        }
+        "rate_limited" => return Err(LoginError::RateLimited),
+        "auth_failure" => Reason::AuthFailure,
+        "service_unavailable" => Reason::AuthServiceUnavailable,
+        "other_error" => Reason::AuthOtherError,
+        "request_timeout" => Reason::AuthRequestTimeout,
+        "request_exception" => Reason::AuthRequestException,
+        "form_error_before_request" => Reason::AuthFormErrorBeforeRequest,
+        "login_unknown_before_request" => Reason::AuthLoginUnknownBeforeRequest,
+        "form_error_after_response" => Reason::AuthFormErrorAfterResponse,
+        "form_error_after_success" => Reason::AuthFormErrorAfterSuccess,
+        "form_error_after_mfa" => Reason::AuthFormErrorAfterMfa,
+        _ => return Err(LoginError::RendererFailed),
+    };
+    logging::record(Event::AuthFailed, reason);
+    Err(LoginError::AuthRejected)
+}
+
+/// Record which renderer step failed. The login result is logged separately,
+/// and the UI still shows one generic message for every step.
+fn fail(step: Reason) -> LoginError {
+    logging::record(Event::RendererStepFailed, step);
+    LoginError::RendererFailed
+}
+
+/// Attribute a renderer failure from a shared helper, such as CDP evaluation.
+fn at<T>(step: Reason, result: Result<T, LoginError>) -> Result<T, LoginError> {
+    result.map_err(|error| match error {
+        LoginError::RendererFailed => fail(step),
+        error => error,
+    })
+}
+
+/// `fill()` returns `true` or one of these fixed codes, never page data.
+pub(super) fn fill_failure(value: &Value) -> Reason {
+    match value.as_str() {
+        Some("automation_detected") => Reason::RendererAutomationDetected,
+        Some("form_not_ready") => Reason::RendererFormNotReady,
+        Some("script_missing") => Reason::RendererScriptMissing,
+        Some("binding_missing") => Reason::RendererBindingMissing,
+        Some("binding_invalid") => Reason::RendererBindingInvalid,
+        Some("handlers_missing") => Reason::RendererHandlersMissing,
+        Some("values_not_kept") => Reason::RendererValuesNotKept,
+        _ => Reason::RendererFill,
     }
 }
 
@@ -478,32 +549,32 @@ pub(super) fn sign_in(
     let ux = root.join("RiotClientElectron").join("Riot Client.exe");
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .ok_or(LoginError::RendererFailed)?;
+        .ok_or_else(|| fail(Reason::RendererLockfile))?;
     let data = local.join("Riot Games").join("Riot Client");
     let lock = std::fs::read_to_string(data.join("Config").join("lockfile"))
-        .map_err(|_| LoginError::RendererFailed)?;
+        .map_err(|_| fail(Reason::RendererLockfile))?;
     let pid = lock
         .split(':')
         .nth(1)
         .and_then(|p| p.parse::<u32>().ok())
-        .ok_or(LoginError::RendererFailed)?;
+        .ok_or_else(|| fail(Reason::RendererLockfile))?;
     let machine = api
         .get("/riotclient/machine-id")
         .filter(|(code, _)| *code == 200)
         .and_then(|(_, v)| v.as_str().map(str::to_owned))
-        .ok_or(LoginError::RendererFailed)?;
+        .ok_or_else(|| fail(Reason::RendererClientInfo))?;
     let session = api
         .get("/product-session/v1/host-session/id")
         .filter(|(code, _)| *code == 200)
         .and_then(|(_, v)| v.as_str().map(str::to_owned))
-        .ok_or(LoginError::RendererFailed)?;
+        .ok_or_else(|| fail(Reason::RendererClientInfo))?;
     let args: Vec<OsString> = vec![
         format!(
             "--app-port={}",
             api.base
                 .rsplit(':')
                 .next()
-                .ok_or(LoginError::RendererFailed)?
+                .ok_or_else(|| fail(Reason::RendererClientInfo))?
         )
         .into(),
         format!("--remoting-auth-token={}", api.password).into(),
@@ -518,10 +589,10 @@ pub(super) fn sign_in(
     ];
     renderer.normal = Some((ux.clone(), args.clone(), api.base.clone()));
     // Port 0 in Chromium enables its automation mode; pass a concrete port.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| LoginError::RendererFailed)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| fail(Reason::RendererSpawn))?;
     let port = listener
         .local_addr()
-        .map_err(|_| LoginError::RendererFailed)?
+        .map_err(|_| fail(Reason::RendererSpawn))?
         .port();
     drop(listener);
     check_cancelled(cancel)?;
@@ -531,28 +602,29 @@ pub(super) fn sign_in(
         OsString::from("--remote-debugging-address=127.0.0.1"),
         OsString::from(format!("--remote-debugging-port={port}")),
     ]);
-    renderer.child = Some(
+    renderer.child = Some(at(
+        Reason::RendererSpawn,
         OwnedProcess::spawn(&ux, &debug_args)
-            .map_err(|error| launch_error(&error, LoginError::RendererFailed))?,
-    );
+            .map_err(|error| launch_error(&error, LoginError::RendererFailed)),
+    )?);
     let http = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
-        .map_err(|_| LoginError::RendererFailed)?;
+        .map_err(|_| fail(Reason::RendererSpawn))?;
     let start = Instant::now();
     let endpoint = loop {
         check_cancelled(cancel)?;
         if start.elapsed() > Duration::from_secs(30) {
-            return Err(LoginError::RendererFailed);
+            return Err(fail(Reason::RendererTargetTimeout));
         }
         if renderer
             .child
             .as_ref()
             .is_some_and(|child| child.has_exited().unwrap_or(true))
         {
-            return Err(LoginError::RendererFailed);
+            return Err(fail(Reason::RendererExited));
         }
         let targets = http
             .get(format!("http://127.0.0.1:{port}/json/list"))
@@ -578,13 +650,23 @@ pub(super) fn sign_in(
         }
         wait(cancel, Duration::from_millis(200))?;
     };
-    renderer.cdp = Some(Cdp::connect(&endpoint, port)?);
-    let cdp = renderer.cdp.as_mut().ok_or(LoginError::RendererFailed)?;
-    cdp.eval(include_str!("riot_renderer.js"), cancel)?;
+    renderer.cdp = Some(at(Reason::RendererConnect, Cdp::connect(&endpoint, port))?);
+    let cdp = renderer
+        .cdp
+        .as_mut()
+        .ok_or_else(|| fail(Reason::RendererConnect))?;
+    at(
+        Reason::RendererInject,
+        cdp.eval(include_str!("riot_renderer.js"), cancel),
+    )?;
     let start = Instant::now();
-    while cdp.eval("globalThis.__leagueAccountsLogin.ready()", cancel)? != true {
+    while at(
+        Reason::RendererFormCheck,
+        cdp.eval("globalThis.__leagueAccountsLogin.ready()", cancel),
+    )? != true
+    {
         if start.elapsed() > Duration::from_secs(30) {
-            return Err(LoginError::RendererFailed);
+            return Err(fail(Reason::RendererFormTimeout));
         }
         wait(cancel, Duration::from_millis(200))?;
     }
@@ -600,11 +682,16 @@ pub(super) fn sign_in(
     );
     let filled = cdp.eval(&expression, cancel);
     expression.clear();
-    if filled? != true {
-        return Err(LoginError::RendererFailed);
+    let filled = at(Reason::RendererFill, filled)?;
+    if filled != true {
+        return Err(fail(fill_failure(&filled)));
     }
-    if cdp.eval("globalThis.__leagueAccountsLogin.submit()", cancel)? != true {
-        return Err(LoginError::RendererFailed);
+    if at(
+        Reason::RendererSubmit,
+        cdp.eval("globalThis.__leagueAccountsLogin.submit()", cancel),
+    )? != true
+    {
+        return Err(fail(Reason::RendererSubmit));
     }
     let start = Instant::now();
     let mut verification = false;
@@ -613,9 +700,9 @@ pub(super) fn sign_in(
         if start.elapsed() > Duration::from_secs(300) {
             return Err(LoginError::Timeout);
         }
-        let current = LocalApi::read().ok_or(LoginError::RendererFailed)?;
+        let current = LocalApi::read().ok_or_else(|| fail(Reason::RendererApiLost))?;
         if current.base != api.base {
-            return Err(LoginError::RendererFailed);
+            return Err(fail(Reason::RendererApiLost));
         }
         if current.session() == Session::SignedIn {
             if let Some(name) = current.username() {
@@ -626,17 +713,23 @@ pub(super) fn sign_in(
                 };
             }
         }
-        let state = cdp.eval("globalThis.__leagueAccountsLogin.status()", cancel)?;
-        let state = state.as_str().ok_or(LoginError::RendererFailed)?;
-        auth_result(state)?;
+        let state = at(
+            Reason::RendererStatus,
+            cdp.eval("globalThis.__leagueAccountsLogin.status()", cancel),
+        )?;
+        let state = state.as_str().ok_or_else(|| fail(Reason::RendererStatus))?;
+        at(Reason::RendererStatus, auth_result(state))?;
         let multifactor = !verification
             && current
                 .get("/rso-authenticator/v1/authentication")
                 .is_some_and(|(status, body)| status == 200 && body["type"] == "multifactor");
         if (state == "verification" || multifactor) && !verification {
-            cdp.eval(
-                "globalThis.__leagueAccountsLogin.showVerification()",
-                cancel,
+            at(
+                Reason::RendererStatus,
+                cdp.eval(
+                    "globalThis.__leagueAccountsLogin.showVerification()",
+                    cancel,
+                ),
             )?;
             progress(LoginStep::Verification);
             verification = true;
@@ -674,6 +767,25 @@ mod tests {
                 .map(|(headless, _)| *headless)
                 .collect()
         })
+    }
+
+    #[test]
+    fn every_fill_failure_code_names_its_own_step() {
+        let script = include_str!("riot_renderer.js");
+        for code in [
+            "automation_detected",
+            "form_not_ready",
+            "script_missing",
+            "binding_missing",
+            "binding_invalid",
+            "handlers_missing",
+            "values_not_kept",
+        ] {
+            assert!(script.contains(&format!("\"{code}\"")), "{code} not in script");
+            assert_ne!(fill_failure(&json!(code)), Reason::RendererFill, "{code}");
+        }
+        assert_eq!(fill_failure(&json!(false)), Reason::RendererFill);
+        assert_eq!(fill_failure(&json!("anything else")), Reason::RendererFill);
     }
 
     #[test]
@@ -979,13 +1091,37 @@ mod tests {
             assert_eq!(auth_result(state), Ok(()));
         }
         for (state, error) in [
-            ("rejected", LoginError::AuthRejected),
             ("captcha_rejected", LoginError::CaptchaRejected),
             ("rate_limited", LoginError::RateLimited),
             ("changed", LoginError::RendererFailed),
             ("unexpected", LoginError::RendererFailed),
         ] {
             assert_eq!(auth_result(state), Err(error));
+        }
+    }
+
+    #[test]
+    fn auth_diagnostics_only_log_known_categories() {
+        for (state, expected) in [
+            ("auth_failure", LoginError::AuthRejected),
+            ("service_unavailable", LoginError::AuthRejected),
+            ("other_error", LoginError::AuthRejected),
+            ("request_timeout", LoginError::AuthRejected),
+            ("request_exception", LoginError::AuthRejected),
+            ("form_error_before_request", LoginError::AuthRejected),
+            ("login_unknown_before_request", LoginError::AuthRejected),
+            ("captcha_error", LoginError::CaptchaRejected),
+            ("captcha_expired", LoginError::CaptchaRejected),
+            ("form_error_after_response", LoginError::AuthRejected),
+            ("form_error_after_success", LoginError::AuthRejected),
+            ("form_error_after_mfa", LoginError::AuthRejected),
+        ] {
+            let log = logging::capture(|| {
+                assert_eq!(auth_result(state), Err(expected));
+                assert_eq!(auth_result("private-data"), Err(LoginError::RendererFailed));
+            });
+            assert!(log.contains(&format!("event=auth_failed reason={state} ")));
+            assert!(!log.contains("private-data"));
         }
     }
 
