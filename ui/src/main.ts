@@ -1534,27 +1534,6 @@ function wire(): void {
   $("#rank-save-error button").addEventListener("click", () => void refreshAll());
   $("#retry-load").addEventListener("click", () => void retryLoad());
   $("#open-add").addEventListener("click", () => openAddDrawer());
-  // Inyecta el botón "LoL Remote" en la barra lateral junto al resto de acciones
-  const settingsBtn = document.querySelector<HTMLButtonElement>('[data-action="settings"]');
-  if (settingsBtn && !document.querySelector('[data-action="remote"]')) {
-    const remoteBtn = settingsBtn.cloneNode(true) as HTMLButtonElement;
-    remoteBtn.dataset.action = "remote";
-    remoteBtn.removeAttribute("data-i18n");
-    remoteBtn.innerHTML = `${icon("external-link")}<span>LoL Remote</span>`;
-    settingsBtn.parentElement?.insertBefore(remoteBtn, settingsBtn);
-  }
-
-  document.querySelectorAll<HTMLButtonElement>("[data-action]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const action = button.dataset.action;
-      if (action === "remote") void openRemoteModal();
-      if (action === "import") void importData();
-      if (action === "export") void exportData();
-      if (action === "logs") void guard(() => api.openLogsFolder(), "toast.logsFailed");
-      if (action === "shortcuts") showShortcuts();
-      if (action === "settings") void openSettings();
-    });
-  });
   document.querySelectorAll<HTMLButtonElement>("[data-action]").forEach((button) => {
     button.addEventListener("click", () => {
       const action = button.dataset.action;
