@@ -1377,6 +1377,7 @@ async function openRemoteModal(): Promise<void> {
             <button type="button" class="btn btn-ghost" data-copy-remote style="padding:4px 10px;font-size:12px">${icon("copy", 13)} Copiar</button>
           </div>
         </div>
+        ${info.running ? "" : `<p style="margin:0;padding:10px 14px;width:100%;border:1px solid #e84057;background:rgba(232,64,87,0.08);color:#ffb3bd;font-size:13px">El servidor del celular no pudo arrancar: el puerto 3000 está ocupado. Cerrá otras copias de League Accounts (también desde la bandeja del sistema) y volvé a abrir la app.</p>`}
         <div id="remote-live" style="width:100%;padding:10px 14px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);display:flex;justify-content:space-between;font-size:13px">
           <span>📱 Celulares: <b id="remote-clients">${info.connectedClients}</b></span>
           <span>🎮 Cliente LoL: <b id="remote-phase" style="color:${info.lcuConnected ? "#0ac8b9" : "#e0a63c"}">${esc(info.lcuConnected ? info.phase : "Cerrado")}</b></span>

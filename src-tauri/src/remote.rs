@@ -27,6 +27,10 @@ use tokio::sync::{broadcast, RwLock};
 
 const INDEX_HTML: &str = include_str!("../remote_ui/index.html");
 const STYLES_CSS: &str = include_str!("../remote_ui/styles.css");
+// Las mismas fuentes que usa la app de escritorio, para que el celular se vea igual.
+const FONT_BEAUFORT_BOLD: &[u8] = include_bytes!("../../ui/public/league/fonts/beaufort-bold.otf");
+const FONT_SPIEGEL_REGULAR: &[u8] = include_bytes!("../../ui/public/league/fonts/spiegel-regular.otf");
+const FONT_SPIEGEL_SEMIBOLD: &[u8] = include_bytes!("../../ui/public/league/fonts/spiegel-semibold.otf");
 const SW_SLOTS_URL: &str = "/lol-lobby/v1/lobby/members/localMember/player-slots";
 const SW_ROLES: [&str; 5] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 
@@ -60,6 +64,8 @@ pub struct RemoteState {
     pub last_role_change: RwLock<Option<(Instant, Value)>>,
     pub rec_cache: RwLock<HashMap<String, Value>>,
     pub summoner_id: RwLock<Option<u64>>,
+    /// false si no se pudo abrir el puerto (por ejemplo, otra copia de la app ya lo usa).
+    pub listening: std::sync::atomic::AtomicBool,
 }
 
 pub fn load_or_create_pin() -> String {
@@ -108,6 +114,7 @@ impl RemoteState {
             last_role_change: RwLock::new(None),
             rec_cache: RwLock::new(HashMap::new()),
             summoner_id: RwLock::new(None),
+            listening: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -226,11 +233,18 @@ pub fn spawn_remote_server(state: Arc<RemoteState>) {
             .route("/", get(serve_index))
             .route("/index.html", get(serve_index))
             .route("/styles.css", get(serve_css))
+            .route("/check", get(check_pin))
+            .route("/fonts/:name", get(serve_font))
             .with_state(s_http.clone());
 
         let addr = SocketAddr::from(([0, 0, 0, 0], s_http.port));
-        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-            let _ = axum::serve(listener, app).await;
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                s_http.listening.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = axum::serve(listener, app).await;
+                s_http.listening.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => eprintln!("LoL Remote: no pude abrir el puerto {}: {}", s_http.port, e),
         }
     });
 }
@@ -244,6 +258,8 @@ async fn serve_index(
         let pin = params.get("pin").map(|s| s.as_str()).unwrap_or("");
         let current_pin = state.pin.read().await.clone();
         if pin != current_pin {
+            // Frena a quien pruebe PINs al azar desde la red
+            tokio::time::sleep(Duration::from_millis(800)).await;
             return (StatusCode::UNAUTHORIZED, "PIN inválido").into_response();
         }
         return ws_upgrade.on_upgrade(move |socket| handle_ws(socket, state));
@@ -253,6 +269,33 @@ async fn serve_index(
 
 async fn serve_css() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+}
+
+// El celular pregunta acá si su PIN sigue valiendo antes de olvidarlo
+// (si no, un corte de Wi-Fi lo obligaba a escribirlo de nuevo).
+async fn check_pin(Query(params): Query<HashMap<String, String>>, State(state): State<Arc<RemoteState>>) -> StatusCode {
+    let pin = params.get("pin").cloned().unwrap_or_default();
+    let ok = pin == *state.pin.read().await;
+    if ok {
+        StatusCode::NO_CONTENT
+    } else {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+async fn serve_font(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let bytes: &'static [u8] = match name.as_str() {
+        "beaufort-bold.otf" => FONT_BEAUFORT_BOLD,
+        "spiegel-regular.otf" => FONT_SPIEGEL_REGULAR,
+        "spiegel-semibold.otf" => FONT_SPIEGEL_SEMIBOLD,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [(header::CONTENT_TYPE, "font/otf"), (header::CACHE_CONTROL, "public, max-age=604800")],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn handle_ws(socket: WebSocket, state: Arc<RemoteState>) {
@@ -270,8 +313,20 @@ async fn handle_ws(socket: WebSocket, state: Arc<RemoteState>) {
     let _ = sender.send(Message::Text(init_msg)).await;
     let _ = sender.send(Message::Text(curr_state.to_string())).await;
 
+    // Respuestas solo para este celular (avisos y skins), aparte del estado que va a todos.
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let send_task = tauri::async_runtime::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                r = rx.recv() => match r {
+                    Ok(m) => m,
+                    // Si el celular se atrasó (pantalla bloqueada), se saltean los mensajes viejos
+                    // en vez de cortar las actualizaciones para siempre.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                Some(m) = direct_rx.recv() => m,
+            };
             if sender.send(Message::Text(msg)).await.is_err() {
                 break;
             }
@@ -279,10 +334,15 @@ async fn handle_ws(socket: WebSocket, state: Arc<RemoteState>) {
     });
 
     let state_cmd = state.clone();
-    while let Some(Ok(Message::Text(text))) = receiver.next().await {
+    while let Some(Ok(msg)) = receiver.next().await {
+        let text = match msg {
+            Message::Text(t) => t,
+            Message::Close(_) => break,
+            _ => continue,
+        };
         if let Ok(cmd_msg) = serde_json::from_str::<Value>(&text) {
             if let Some(reply) = execute_command(&state_cmd, &cmd_msg).await {
-                let _ = state_cmd.tx.send(reply.to_string());
+                let _ = direct_tx.send(reply.to_string());
             }
             refresh_state(&state_cmd).await;
         }
@@ -560,7 +620,7 @@ pub async fn refresh_state(state: &Arc<RemoteState>) {
             });
         } else if phase == "ReadyCheck" {
             let (_, r) = state.lcu(reqwest::Method::GET, "/lol-matchmaking/v1/ready-check", None).await;
-            st["ready"] = json!({ "response": r.get("playerResponse") });
+            st["ready"] = json!({ "response": r.get("playerResponse"), "timer": r.get("timer") });
         } else if phase == "ChampSelect" {
             let (code, s) = state.lcu(reqwest::Method::GET, "/lol-champ-select/v1/session", None).await;
             if code == 200 {
@@ -1106,13 +1166,14 @@ pub async fn get_remote_status(state: tauri::State<'_, Arc<RemoteState>>) -> Res
     let qr_svg = code
         .render::<svg::Color>()
         .min_dimensions(180, 180)
-        .dark_color(svg::Color("#c8aa6e"))
-        .light_color(svg::Color("#0a1428"))
+        // Módulos oscuros sobre fondo claro: muchas cámaras no leen un QR invertido.
+        .dark_color(svg::Color("#0a1428"))
+        .light_color(svg::Color("#f0e6d2"))
         .build();
 
     let last = state.last_state.read().await;
     Ok(RemoteStatusUI {
-        running: true,
+        running: state.listening.load(std::sync::atomic::Ordering::Relaxed),
         url,
         pin,
         qr_svg,
